@@ -33,7 +33,6 @@ class Result:
     flaky: list[Flagged] = field(default_factory=list)
     review: list[Flagged] = field(default_factory=list)  # failed every run: a bug, or a wrong expectation
     planner_errors: list[str] = field(default_factory=list)
-    files: list[str] = field(default_factory=list)
     pytest_ok: bool | None = None
     mutants: dict[str, list[str]] = field(default_factory=dict)  # mutant -> failing tests (empty = survived)
 
@@ -114,7 +113,7 @@ def run_pytest(out_dir: str, api_url: str) -> tuple[bool, list[str]]:
 
 
 def finish(res: Result, out_dir: str, base_url: str, mutants: dict[str, str], log=lambda _: None) -> Result:
-    res.files = [str(p) for p in write_tests(res.kept, out_dir)]
+    write_tests(res.kept, out_dir)
     if not res.kept:
         return res
     res.pytest_ok, failing = run_pytest(out_dir, base_url)

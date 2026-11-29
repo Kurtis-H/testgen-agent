@@ -13,7 +13,6 @@ from dataclasses import asdict, dataclass, field
 
 from testgen_agent.spec import Operation
 
-PLACEHOLDERS = ("{{unique_email}}", "{{unique_name}}")
 MAX_CASE_BYTES = 4000
 
 
