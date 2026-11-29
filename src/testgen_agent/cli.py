@@ -24,18 +24,18 @@ def report(res: Result, model: str) -> str:
         caught = sum(bool(f) for f in res.mutants.values())
         score = f"**{caught} of {len(res.mutants)} mutants caught ({caught / len(res.mutants):.0%})**"
     lines = [
-        "## 🤖 testgen-agent report",
+        "## testgen-agent report",
         "",
         f"Model `{model}` · {res.operations} operations · {res.proposed} tests proposed",
         "",
         "| Outcome | Count | Meaning |",
         "|---|--:|---|",
-        f"| ✅ Kept | {len(res.kept)} | passed 3 runs in a row; written to disk |",
-        f"| ❓ Needs review | {len(res.review)} | failed every run: a real bug **or** a wrong expectation |",
-        f"| 〰️ Flaky | {len(res.flaky)} | passed sometimes; dropped |",
-        f"| ✗ Invalid | {len(res.invalid)} | broke the rules (unknown endpoint, undocumented status...); dropped |",
-        f"| = Duplicate | {len(res.duplicates)} | same request and checks as another test; dropped |",
-        f"| ⚠️ Weak | {len(res.weak)} | kept, but only checks a success status code |",
+        f"| Kept | {len(res.kept)} | passed 3 runs in a row; written to disk |",
+        f"| Needs review | {len(res.review)} | failed every run: a real bug **or** a wrong expectation |",
+        f"| Flaky | {len(res.flaky)} | passed sometimes; dropped |",
+        f"| Invalid | {len(res.invalid)} | broke the rules (unknown endpoint, undocumented status...); dropped |",
+        f"| Duplicate | {len(res.duplicates)} | same request and checks as another test; dropped |",
+        f"| Weak | {len(res.weak)} | kept, but only checks a success status code |",
         "",
     ]
     if res.pytest_ok is not None:
@@ -44,21 +44,19 @@ def report(res: Result, model: str) -> str:
         lines += [f"### Mutation score: {score}", "", "| Mutant | Result | Caught by |", "|---|---|---|"]
         for name, failing in res.mutants.items():
             lines.append(
-                f"| {md_escape(name)} | {'✅ caught' if failing else '❌ survived'} | {md_escape(', '.join(failing[:3])) or '-'} |"
+                f"| {md_escape(name)} | {'caught' if failing else '**survived**'} | {md_escape(', '.join(failing[:3])) or '-'} |"
             )
         lines += ["", "A surviving mutant is a bug the generated tests can't see: a gap to fill by hand.", ""]
     if res.review:
-        lines += ["### ❓ Needs human review", "", "| Test | Request | Problem |", "|---|---|---|"]
+        lines += ["### Needs human review", "", "| Test | Request | Problem |", "|---|---|---|"]
         for f in res.review:
             req = f"{f.case.method} {f.case.path} {json.dumps(f.case.query) if f.case.query else ''}".strip()
             lines.append(f"| `{f.case.name}` | {md_escape(req)} | {md_escape('; '.join(f.problems))} |")
         lines.append("")
     if res.invalid:
-        lines += (
-            ["### ✗ Rejected proposals", ""] + [f"- `{md_escape(n)}`: {md_escape(r)}" for n, r in res.invalid] + [""]
-        )
+        lines += ["### Rejected proposals", ""] + [f"- `{md_escape(n)}`: {md_escape(r)}" for n, r in res.invalid] + [""]
     if res.weak:
-        lines += ["### ⚠️ Weak tests (status code only)", ""] + [f"- `{c.name}`" for c in res.weak] + [""]
+        lines += ["### Weak tests (status code only)", ""] + [f"- `{c.name}`" for c in res.weak] + [""]
     if res.planner_errors:
         lines += ["### Planner errors", ""] + [f"- {md_escape(e)}" for e in res.planner_errors] + [""]
     return "\n".join(lines) + "\n"
