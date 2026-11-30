@@ -1,0 +1,6 @@
+{
+ "ref": "example/shop#12",
+ "title": "Sign up for an account",
+ "body": "As a new shopper, I want to create an account, so that I can check out faster next time.\n\n## Acceptance criteria\n\n- I can sign up with my name, a valid email address, a password and my age.\n- An email address that isn't valid is refused.\n- The password must be at least 8 characters.\n- The password and its confirmation must match.\n- Shoppers must be 13 or older.\n- Only one account can use an email address.\n- Signing up should feel quick.",
+ "url": ""
+}
