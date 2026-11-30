@@ -10,3 +10,4 @@ report.md
 !examples/generated/
 build/
 dist/
+.coverage
