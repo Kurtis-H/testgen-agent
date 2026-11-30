@@ -70,23 +70,49 @@ No GPU? `--provider fake` uses a scripted planner that makes realistic mistakes 
 
 ## From a user story: an agent team
 
-`story2tests` starts one step earlier, from a user story instead of a spec. Three agents each do one job, and code checks their work between steps:
+`story2tests` starts one step earlier, from a user story instead of a spec: a markdown file, or a GitHub issue together with the pull request that implements it. Three agents each do one job, and code checks their work between steps:
 
 | Role | Its job | What code checks after it |
 |---|---|---|
 | **Analyst** | Lists the story's acceptance criteria, each with the exact words it comes from. Marks vague ones ("should feel quick") as questions for the product owner. | Each quote must really be in the story. A criterion the analyst made up is dropped, and so is every test written for it. |
-| **Test designer** | Designs positive, negative and boundary cases for each criterion, as JSON. A check that needs several requests becomes a manual check rather than a fake test. | Each case must name a real criterion and pass the same spec validation as `testgen`. Then it runs 3 times: kept, flaky or sent to review, never "fixed". |
-| **Reviewer** | Reads the design like a QA lead: missing negatives, boundaries, and places where the story and the spec disagree. | Nothing: its notes go to a human. Coverage is computed from the tests that were kept, so the reviewer can't mark a criterion covered. |
+| **Test designer** | Designs positive, negative and boundary cases for each criterion, as JSON: API requests, and browser steps for what a user sees on a page. A check that needs several requests becomes a manual check rather than a fake test. | API cases pass the same spec validation as `testgen`. Browser cases may only use five steps (open a page, fill a field by its label, click a button by its name, check a test id's text, check it's empty), and may only open pages of the app under test. |
+| **Reviewer** | Reads the design like a QA lead: missing negatives, boundaries, places where the story and the spec disagree, and, given a pull request, criteria its diff doesn't implement. | Nothing: its notes go to a human. Coverage is computed from the tests that were kept, so the reviewer can't mark a criterion covered. |
+
+Then a person decides, twice:
 
 ```bash
-story2tests --story examples/stories/signup.md --spec examples/bug-hunt-lab.openapi.json \
-  --base-url http://127.0.0.1:3000 --out story_tests --md story-report.md --require-coverage \
-  --mutant SIGNUP-1=http://127.0.0.1:3001 --mutant SIGNUP-2=http://127.0.0.1:3002
+# 1. The team plans. Nothing runs against the app yet.
+story2tests --issue OWNER/REPO#12 --pr OWNER/REPO#13 --spec openapi.json \
+  --base-url http://127.0.0.1:3000 --ui-page /signup.html --plan-out plan.json
+
+# 2. Read plan.md, edit plan.json if needed (drop a case, fix an expectation), then approve it.
+story2tests approve plan.json --by "Kurtis"
+
+# 3. Exactly the approved plan runs: every case 3 times, browser cases with a screenshot per step.
+story2tests --plan plan.json --spec openapi.json --base-url http://127.0.0.1:3000 \
+  --out story_tests --md story-report.md --results results.json --require-coverage \
+  --mutant SIGNUP-3=http://127.0.0.1:3003
+
+# 4. Sign off the results.
+story2tests approve results.json --by "Kurtis"
 ```
 
-The report is a traceability matrix: each criterion, the words it came from, the tests that cover it, and whether it's covered, a manual check, a gap or a question. See [`examples/story-report.md`](examples/story-report.md), from the scripted team against bug-hunt-lab. In that run the code dropped a rule the analyst invented ("must contain a number"), three bad cases, and sent a wrong expectation to review. The kept tests catch both signup mutants, including the password-length boundary that the single-agent planner above missed.
+An approval records who, when, and a SHA-256 of the file. A plan edited after it was approved won't run until it's approved again, and loading a plan validates every case again, so an approved hand edit still can't open a page on another site.
 
-`--require-coverage` fails the run when a testable criterion has no kept test, so it can gate a pull request. CI runs the scripted team; `--provider ollama --model <model>` runs every role on one free local model.
+The issue and pull request come from GitHub's REST API (read-only; `GITHUB_TOKEN` for private repos), or from JSON files saved from it, which is how CI runs. Code also checks that the pull request mentions the issue it claims to implement.
+
+### What it caught
+
+Against bug-hunt-lab, from [the signup issue](examples/github/signup-issue.json) and [its pull request](examples/github/signup-pr.json), the scripted team's [plan](examples/story-plan.md) was approved and run ([report](examples/story-report.md)):
+
+- 8 API and 4 browser tests kept, covering 5 of 6 testable criteria. The sixth (one account per email) needs two requests, so it's a manual check, and "should feel quick" went to the product owner as a question.
+- The code dropped a rule the analyst invented, three bad API cases, and two browser cases: one that opened another site, one that tried to run JavaScript. A wrong expectation (a blank name accepted) failed every run and went to review, unchanged.
+- The reviewer, reading the pull request, noticed its `validateSignup` never compares the password with its confirmation.
+- **All 3 signup bugs caught.** SIGNUP-3 is an error message that never clears once fixed. The API is correct, so only a browser can see it, and only the browser case that fixes a short password and submits again catches it:
+
+![The SIGNUP-3 bug: an 8-character password, but the "at least 8 characters" error is still on screen](examples/screenshots/signup-3-caught.png)
+
+CI runs this whole flow with the scripted team, including a check that an unapproved plan refuses to run, and requires all three bugs caught. `--provider ollama --model <model>` runs every role on one free local model. Browser cases need `pip install "testgen-agent[ui]"` and `playwright install chromium` (or `PW_CHANNEL=chrome` to use an installed Chrome).
 
 ## Design decisions
 

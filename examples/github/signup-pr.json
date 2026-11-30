@@ -1,0 +1,20 @@
+{
+ "ref": "example/shop#13",
+ "title": "Signup page and validation",
+ "body": "Closes #12. Adds the signup form and shared validation for name, email, password length and age.",
+ "url": "",
+ "files": [
+  {
+   "filename": "public/lib/validation.js",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -1,20 +1,28 @@\n+// Signup validation. Shared by the browser and the server.\n+const GOOD_EMAIL = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/;\n+export const MIN_PASSWORD = 8;\n+\n+export function validateSignup(data) {\n+  const errors = {};\n+  if (!String(data.name ?? '').trim()) errors.name = 'Name is required';\n+  if (!GOOD_EMAIL.test(String(data.email ?? '').trim())) errors.email = 'Enter a valid email address';\n+  if (String(data.password ?? '').length < MIN_PASSWORD) errors.password = `Password must be at least ${MIN_PASSWORD} characters`;\n+  const age = Number(data.age);\n+  if (!Number.isInteger(age) || age < 13 || age > 120) errors.age = 'Age must be a whole number from 13 to 120';\n+  return { ok: Object.keys(errors).length === 0, errors };\n+}"
+  },
+  {
+   "filename": "public/signup.html",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,3 @@\n+<form id=\"signup\" novalidate>\n+  <label for=\"email\">Email</label><input id=\"email\" name=\"email\" type=\"email\">\n+  <button type=\"submit\" id=\"submit\">Create account</button>"
+  }
+ ]
+}

@@ -19,6 +19,10 @@ a model can't be trusted to keep:
   every run is a bug or a wrong expectation, and goes to review, unchanged.
 * Coverage is computed from what was kept, not from what the reviewer says:
   a testable criterion with no kept test is a gap, whatever the team believes.
+
+Planning and proving are separate steps (`plan_team`, then `prove`), so a person
+can read and approve the plan before anything runs (see plan.py). Browser cases
+(ui.py) and the pull request's changes (github.py) are optional inputs.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -33,7 +38,9 @@ import httpx
 from testgen_agent.agent import Flagged
 from testgen_agent.cases import InvalidCase, TestCase, validate
 from testgen_agent.executor import execute
+from testgen_agent.github import PullRequest, links_issue
 from testgen_agent.spec import Operation
+from testgen_agent.ui import Browser, UICase, validate_ui
 
 MAX_STORY_CHARS = 8000
 CRITERION_ID = re.compile(r"^AC-\d{1,2}$")
@@ -58,6 +65,13 @@ Rules:
 - Only use operations and status codes the spec lists. Only assert what the story or spec states.
 - For values that must be unique per run, use "{{unique_email}}" or "{{unique_name}}".
 - Return ONLY the JSON array."""
+
+DESIGNER_UI = """
+You may also design browser cases, for rules a user sees on a page (error messages, what changes after a fix):
+{"criterion": "AC-1", "name": "short_snake_case", "why": "what it checks", "ui": [steps]}
+Steps, one verb each: {"goto": "/path"}, {"fill": {"label": "Field label", "value": "text"}},
+{"click": {"button": "Button name"}}, {"expect_text": {"testid": "id", "contains": "text"}}, {"expect_empty": {"testid": "id"}}.
+Start with goto, end with a check, and only use the labels, buttons and test ids listed for the pages below."""
 
 REVIEWER = """You are a QA lead reviewing a test design against its user story.
 You get the criteria and the proposed cases as JSON. Return a JSON array of notes:
@@ -110,6 +124,12 @@ class Manual:
 
 
 @dataclass
+class UIFlagged:
+    case: UICase
+    problems: list[str]
+
+
+@dataclass
 class StoryResult:
     criteria: list[Criterion] = field(default_factory=list)
     invented: list[tuple[str, str]] = field(default_factory=list)  # (id, quote) not found in the story
@@ -120,10 +140,21 @@ class StoryResult:
     manual: list[Manual] = field(default_factory=list)
     notes: list[tuple[str, str]] = field(default_factory=list)  # reviewer: (about, note)
     errors: list[str] = field(default_factory=list)
+    proposed: list[tuple[str, TestCase]] = field(default_factory=list)  # the plan, before proving
+    proposed_ui: list[tuple[str, UICase]] = field(default_factory=list)
+    ui_cases: dict[str, list[UICase]] = field(default_factory=dict)  # criterion -> kept
+    ui_review: list[tuple[str, UIFlagged]] = field(default_factory=list)
+    ui_flaky: list[tuple[str, UIFlagged]] = field(default_factory=list)
+    shots: dict[str, list[str]] = field(default_factory=dict)  # UI case name -> screenshots of a passing run
+    pr_notes: list[str] = field(default_factory=list)  # code's checks of the PR against the story
 
     @property
     def kept(self) -> list[TestCase]:
         return [c for cs in self.cases.values() for c in cs]
+
+    @property
+    def kept_ui(self) -> list[UICase]:
+        return [c for cs in self.ui_cases.values() for c in cs]
 
     @property
     def questions(self) -> list[Criterion]:
@@ -131,7 +162,7 @@ class StoryResult:
 
     def coverage(self, criterion: Criterion) -> str:
         """covered, manual (only a human check), or gap. Decided by what was kept, not by the team."""
-        if self.cases.get(criterion.id):
+        if self.cases.get(criterion.id) or self.ui_cases.get(criterion.id):
             return "covered"
         if any(m.criterion == criterion.id for m in self.manual):
             return "manual"
@@ -183,8 +214,38 @@ def read_criteria(raw: list[dict], story: str, res: StoryResult) -> None:
         )
 
 
-Proposed = list[tuple[str, TestCase]]  # (criterion id, case)
 _MODEL_ERRORS = (InvalidCase, httpx.HTTPError, KeyError)
+
+
+def plan_team(
+    story: str,
+    ops: list[Operation],
+    brain: Brain,
+    pages: list[str] | None = None,
+    pr: PullRequest | None = None,
+    issue=None,
+    log=lambda _: None,
+) -> StoryResult:
+    """The analyst, the designer and the reviewer in turn. Nothing runs against the app yet.
+
+    pages: outlines of the app's pages (ui.page_outline); with them, the designer may
+    propose browser cases. pr: the pull request, as context for the designer and reviewer.
+    """
+    res = StoryResult()
+    story = story[:MAX_STORY_CHARS]
+    if not _analyze(story, brain, res, log):
+        return res
+    testable = [c for c in res.criteria if c.testable]
+    criteria_json = json.dumps([{"id": c.id, "text": c.text} for c in testable], indent=1)
+    context = "\n\n".join(o.describe() for o in ops)
+    if pr is not None:
+        context += "\n\nWhat the pull request changes:\n" + pr.describe()
+        _check_pr(pr, issue, res, log)
+    system = DESIGNER + (DESIGNER_UI + "\n\n" + "\n\n".join(pages) if pages else "")
+    if not _design(system, criteria_json, context, {c.id for c in testable}, ops, bool(pages), brain, res, log):
+        return res
+    _review(criteria_json, context, brain, res)
+    return res
 
 
 def run_team(
@@ -195,20 +256,20 @@ def run_team(
     runs: int = 3,
     log=lambda _: None,
 ) -> StoryResult:
-    """The analyst, the designer and the reviewer in turn, then every case proven live."""
-    res = StoryResult()
-    story = story[:MAX_STORY_CHARS]
-    if not _analyze(story, brain, res, log):
-        return res
-    testable = [c for c in res.criteria if c.testable]
-    criteria_json = json.dumps([{"id": c.id, "text": c.text} for c in testable], indent=1)
-    spec_text = "\n\n".join(o.describe() for o in ops)
-    proposed = _design(criteria_json, spec_text, {c.id for c in testable}, ops, brain, res, log)
-    if proposed is None:
-        return res
-    _review(criteria_json, spec_text, proposed, brain, res)
-    _prove(proposed, base_url, runs, res, log)
+    """Plan and prove in one go, with API cases only."""
+    res = plan_team(story, ops, brain, log=log)
+    prove(res, base_url, runs=runs, log=log)
     return res
+
+
+def _check_pr(pr: PullRequest, issue, res: StoryResult, log) -> None:
+    """Code's own checks of the pull request. Whether it implements each criterion is the reviewer's call."""
+    if issue is not None and not links_issue(pr, issue):
+        res.pr_notes.append(f"The pull request never mentions {issue.ref}: is it the change for this story?")
+    if not pr.files:
+        res.pr_notes.append("The pull request changes no files.")
+    for note in res.pr_notes:
+        log(f"  ! pull request: {note}")
 
 
 def _analyze(story: str, brain: Brain, res: StoryResult, log) -> bool:
@@ -226,25 +287,60 @@ def _analyze(story: str, brain: Brain, res: StoryResult, log) -> bool:
 
 
 def _design(
-    criteria_json: str, spec_text: str, known: set[str], ops: list[Operation], brain: Brain, res: StoryResult, log
-) -> Proposed | None:
-    """2. The designer: cases tied to a criterion, each validated against the spec."""
+    system: str,
+    criteria_json: str,
+    context: str,
+    known: set[str],
+    ops: list[Operation],
+    ui: bool,
+    brain: Brain,
+    res: StoryResult,
+    log,
+) -> bool:
+    """2. The designer: cases tied to a criterion, each validated against the spec or the step rules."""
     try:
         designs = _json_array(
-            brain.ask("designer", DESIGNER, f"Criteria:\n{criteria_json}\n\nAPI operations:\n{spec_text}")
+            brain.ask("designer", system, f"Criteria:\n{criteria_json}\n\nAPI operations:\n{context}")
         )
     except _MODEL_ERRORS as exc:
         res.errors.append(f"designer: {exc}")
-        return None
+        return False
     by_id = {o.operation_id: o for o in ops}
-    proposed: Proposed = []
     seen: set[str] = set()
     for item in designs:
+        if "ui" in item:
+            _accept_ui(item, known, ui, seen, res)
+            continue
         found = _accept(item, known, by_id, seen, res)
         if found is not None:
-            proposed.append(found)
-    log(f"designer: {len(proposed)} cases, {len(res.manual)} manual checks, {len(res.invalid)} rejected")
-    return proposed
+            res.proposed.append(found)
+    log(
+        f"designer: {len(res.proposed)} API cases, {len(res.proposed_ui)} browser cases, "
+        f"{len(res.manual)} manual checks, {len(res.invalid)} rejected"
+    )
+    return True
+
+
+def _accept_ui(item: dict, known: set[str], ui: bool, seen: set[str], res: StoryResult) -> None:
+    cid = str(item.get("criterion", "")).strip().upper()
+    name = str(item.get("name") or "?")[:60]
+    if not ui:
+        res.invalid.append((name, "a browser case, but this run has no pages to test (--ui-page)"))
+        return
+    if cid not in known:
+        res.invalid.append((name, f"names criterion {cid or '(none)'}, which isn't a testable criterion"))
+        return
+    try:
+        case = validate_ui(item)
+    except InvalidCase as exc:
+        res.invalid.append((name, str(exc)))
+        return
+    if "ui:" + case.key() in seen:
+        res.invalid.append((case.name, "duplicate of another case"))
+        return
+    seen.add("ui:" + case.key())
+    case.why = f"{cid}: {case.why}"[:200]
+    res.proposed_ui.append((cid, case))
 
 
 def _accept(
@@ -276,12 +372,13 @@ def _accept(
     return cid, case
 
 
-def _review(criteria_json: str, spec_text: str, proposed: Proposed, brain: Brain, res: StoryResult) -> None:
+def _review(criteria_json: str, context: str, brain: Brain, res: StoryResult) -> None:
     """3. The reviewer: advice for a human. Coverage doesn't depend on it."""
-    design_json = json.dumps(
-        [{"criterion": cid, "name": c.name, "expect_status": c.expect_status, "body": c.body} for cid, c in proposed]
-    )
-    prompt = f"Criteria:\n{criteria_json}\n\nCases:\n{design_json}\n\nSpec:\n{spec_text}"
+    design = [
+        {"criterion": cid, "name": c.name, "expect_status": c.expect_status, "body": c.body} for cid, c in res.proposed
+    ]
+    design += [{"criterion": cid, "name": c.name, "browser_steps": c.steps} for cid, c in res.proposed_ui]
+    prompt = f"Criteria:\n{criteria_json}\n\nCases:\n{json.dumps(design)}\n\nSpec and changes:\n{context}"
     try:
         for note in _json_array(brain.ask("reviewer", REVIEWER, prompt)):
             res.notes.append((str(note.get("about", ""))[:60], str(note.get("note", ""))[:300]))
@@ -289,10 +386,17 @@ def _review(criteria_json: str, spec_text: str, proposed: Proposed, brain: Brain
         res.errors.append(f"reviewer: {exc}")
 
 
-def _prove(proposed: Proposed, base_url: str, runs: int, res: StoryResult, log) -> None:
-    """4. Run each case `runs` times against the live API: kept, flaky, or for review."""
+def prove(
+    res: StoryResult,
+    base_url: str,
+    ui_url: str | None = None,
+    runs: int = 3,
+    shots_dir: str | Path | None = None,
+    log=lambda _: None,
+) -> None:
+    """4. Run each planned case `runs` times against the live app: kept, flaky, or for review."""
     with httpx.Client(base_url=base_url, timeout=15) as client:
-        for cid, case in proposed:
+        for cid, case in res.proposed:
             outcomes = [execute(case, client) for _ in range(runs)]
             passes = sum(o.passed for o in outcomes)
             if passes == runs:
@@ -304,6 +408,26 @@ def _prove(proposed: Proposed, base_url: str, runs: int, res: StoryResult, log) 
             else:
                 res.flaky.append((cid, Flagged(case, [f"passed {passes}/{runs} runs"])))
                 log(f"  ~ flaky     {cid} {case.name}")
+    if res.proposed_ui:
+        _prove_ui(res, ui_url or base_url, runs, Path(shots_dir or "screenshots"), log)
+
+
+def _prove_ui(res: StoryResult, url: str, runs: int, shots: Path, log) -> None:
+    """Browser cases: the screenshots kept are the last run's, so they show what passed or failed."""
+    with Browser() as browser:
+        for cid, case in res.proposed_ui:
+            outcomes = [browser.run(url, case, shots / case.name if i == runs - 1 else None) for i in range(runs)]
+            passes = sum(o.passed for o in outcomes)
+            res.shots[case.name] = [str(p) for p in outcomes[-1].screenshots]
+            if passes == runs:
+                res.ui_cases.setdefault(cid, []).append(case)
+                log(f"  ✓ kept      {cid} {case.name} (browser)")
+            elif passes == 0:
+                res.ui_review.append((cid, UIFlagged(case, outcomes[0].problems)))
+                log(f"  ? review    {cid} {case.name} (browser): {'; '.join(outcomes[0].problems)}")
+            else:
+                res.ui_flaky.append((cid, UIFlagged(case, [f"passed {passes}/{runs} runs"])))
+                log(f"  ~ flaky     {cid} {case.name} (browser)")
 
 
 class FakeTeam:
@@ -318,7 +442,12 @@ class FakeTeam:
     model = "fake-team"
 
     def ask(self, role: str, system: str, user: str) -> str:
-        return json.dumps(SIGNUP_SCRIPT[role])
+        reply = SIGNUP_SCRIPT[role]
+        if role == "designer" and "browser cases" in system:
+            reply = reply + SIGNUP_UI_SCRIPT  # only when the run has pages to test
+        if role == "reviewer" and "What the pull request changes" in user:
+            reply = [*PR_REVIEW_SCRIPT, *reply]  # only when the run has a pull request
+        return json.dumps(reply)
 
 
 _ADA = {"name": "Ada", "email": "{{unique_email}}", "password": "correcthorse", "confirm": "correcthorse", "age": 30}
@@ -355,8 +484,40 @@ SIGNUP_SCRIPT: dict[str, list[dict]] = {
         {"criterion": "AC-1", "operation_id": "createUser", "name": "admin creates account", "body": _signup(), "expect_status": 201},
     ],
     "reviewer": [
+        {"about": "AC-3", "note": "The browser case fixes a short password and submits again; also check that the other fields' errors clear."},
         {"about": "AC-5", "note": "The spec says age 13 to 120, but the story only gives a minimum. Ask whether 121 should be refused, then add a case."},
         {"about": "AC-4", "note": "Add a case where the confirmation differs only in letter case."},
         {"about": "AC-6", "note": "Needs two requests, so it can't be one generated case; keep the manual check."},
     ],
 }  # fmt: skip
+
+
+def _fill_form(**changes: str) -> list[dict]:
+    values = {
+        "Name": "Ada",
+        "Email": "{{unique_email}}",
+        "Password": "correcthorse",
+        "Confirm password": "correcthorse",
+        "Age": "30",
+        **changes,
+    }
+    return [{"fill": {"label": k, "value": v}} for k, v in values.items()]
+
+
+_SUBMIT = {"click": {"button": "Create account"}}
+
+# Browser cases for signup.html, with two mistakes the step rules must catch.
+SIGNUP_UI_SCRIPT: list[dict] = [
+    {"criterion": "AC-1", "name": "signup page welcomes a new shopper", "why": "the whole form, as a user fills it", "ui": [{"goto": "/signup.html"}, *_fill_form(), _SUBMIT, {"expect_text": {"testid": "result", "contains": "Welcome, Ada"}}]},
+    {"criterion": "AC-2", "name": "signup page explains a bad email", "why": "the user is told which field is wrong", "ui": [{"goto": "/signup.html"}, *_fill_form(Email="ada@example"), _SUBMIT, {"expect_text": {"testid": "email-error", "contains": "Enter a valid email address"}}]},
+    {"criterion": "AC-3", "name": "fixing a short password clears its error", "why": "boundary at 8, and the error must go away once fixed", "ui": [{"goto": "/signup.html"}, *_fill_form(Password="abcdefg", **{"Confirm password": "abcdefg"}), _SUBMIT, {"expect_text": {"testid": "password-error", "contains": "at least 8"}}, {"fill": {"label": "Password", "value": "abcdefgh"}}, {"fill": {"label": "Confirm password", "value": "abcdefgh"}}, _SUBMIT, {"expect_empty": {"testid": "password-error"}}, {"expect_text": {"testid": "result", "contains": "Welcome"}}]},
+    {"criterion": "AC-5", "name": "signup page refuses a 12 year old", "ui": [{"goto": "/signup.html"}, *_fill_form(Age="12"), _SUBMIT, {"expect_text": {"testid": "age-error", "contains": "13 to 120"}}]},
+    {"criterion": "AC-1", "name": "signup on the live site", "why": "designer pointed the browser at another host", "ui": [{"goto": "https://bug-hunt-lab.example/signup.html"}, {"expect_text": {"testid": "result", "contains": "Welcome"}}]},
+    {"criterion": "AC-4", "name": "read the session cookie", "ui": [{"goto": "/signup.html"}, {"evaluate": "document.cookie"}, {"expect_empty": {"testid": "confirm-error"}}]},
+]  # fmt: skip
+
+# What a reviewer who read examples/github/signup-pr.json should notice.
+PR_REVIEW_SCRIPT: list[dict] = [
+    {"about": "AC-4", "note": "The pull request's validateSignup never compares the password with its confirmation, yet the story requires it. Either it's missing from this change or it lives elsewhere; the mismatch case will tell."},
+    {"about": "AC-6", "note": "Nothing in the pull request stops a second account with the same email."},
+]  # fmt: skip
