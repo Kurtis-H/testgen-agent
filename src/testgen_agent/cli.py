@@ -62,6 +62,24 @@ def report(res: Result, model: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def parse_mutants(specs: list[str]) -> dict[str, str] | None:
+    """`NAME=URL` arguments as a dict, or None if one is malformed."""
+    if any("=" not in m for m in specs):
+        return None
+    return dict(m.split("=", 1) for m in specs)
+
+
+def write_report(text: str, md_path: str | None) -> None:
+    """Write the report to a file (and the GitHub job summary), or print it."""
+    if not md_path:
+        print(text)
+        return
+    Path(md_path).write_text(text, encoding="utf-8")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="testgen", description="Generate API tests from an OpenAPI spec, verified against the live API."
@@ -91,13 +109,10 @@ def main(argv: list[str] | None = None) -> int:
     if not ops:
         print("testgen: no operations found", file=sys.stderr)
         return 2
-    mutants = {}
-    for m in args.mutant:
-        if "=" not in m:
-            print(f"testgen: --mutant must be NAME=URL, got {m!r}", file=sys.stderr)
-            return 2
-        name, url = m.split("=", 1)
-        mutants[name] = url
+    mutants = parse_mutants(args.mutant)
+    if mutants is None:
+        print("testgen: --mutant must be NAME=URL", file=sys.stderr)
+        return 2
 
     planner = FakePlanner() if args.provider == "fake" else OllamaPlanner(args.model, args.ollama_url)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731
@@ -105,13 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     res = finish(res, args.out, args.base_url, mutants, log)
 
     text = report(res, planner.model)
-    if args.md:
-        Path(args.md).write_text(text, encoding="utf-8")
-        if os.getenv("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-                fh.write(text)
-    else:
-        print(text)
+    write_report(text, args.md)
 
     if res.pytest_ok is False:
         print("testgen: generated tests failed when re-run - not trustworthy", file=sys.stderr)

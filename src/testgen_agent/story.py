@@ -183,6 +183,10 @@ def read_criteria(raw: list[dict], story: str, res: StoryResult) -> None:
         )
 
 
+Proposed = list[tuple[str, TestCase]]  # (criterion id, case)
+_MODEL_ERRORS = (InvalidCase, httpx.HTTPError, KeyError)
+
+
 def run_team(
     story: str,
     ops: list[Operation],
@@ -191,79 +195,102 @@ def run_team(
     runs: int = 3,
     log=lambda _: None,
 ) -> StoryResult:
+    """The analyst, the designer and the reviewer in turn, then every case proven live."""
     res = StoryResult()
     story = story[:MAX_STORY_CHARS]
-    by_id = {o.operation_id: o for o in ops}
-
-    # 1. The analyst: criteria, each quoted from the story.
-    try:
-        read_criteria(_json_array(brain.ask("analyst", ANALYST, f"User story:\n{story}")), story, res)
-    except (InvalidCase, httpx.HTTPError, KeyError) as exc:
-        res.errors.append(f"analyst: {exc}")
+    if not _analyze(story, brain, res, log):
         return res
-    for cid, quote in res.invented:
-        log(f"  ✗ invented  {cid}: not in the story: {quote!r}")
     testable = [c for c in res.criteria if c.testable]
-    log(f"analyst: {len(testable)} testable criteria, {len(res.questions)} questions for the product owner")
-    if not testable:
-        return res
-
-    # 2. The designer: cases tied to a criterion, against the spec.
-    known = {c.id for c in testable}
     criteria_json = json.dumps([{"id": c.id, "text": c.text} for c in testable], indent=1)
     spec_text = "\n\n".join(o.describe() for o in ops)
+    proposed = _design(criteria_json, spec_text, {c.id for c in testable}, ops, brain, res, log)
+    if proposed is None:
+        return res
+    _review(criteria_json, spec_text, proposed, brain, res)
+    _prove(proposed, base_url, runs, res, log)
+    return res
+
+
+def _analyze(story: str, brain: Brain, res: StoryResult, log) -> bool:
+    """1. The analyst: criteria, each quoted from the story. False when there's nothing to test."""
+    try:
+        read_criteria(_json_array(brain.ask("analyst", ANALYST, f"User story:\n{story}")), story, res)
+    except _MODEL_ERRORS as exc:
+        res.errors.append(f"analyst: {exc}")
+        return False
+    for cid, quote in res.invented:
+        log(f"  ✗ invented  {cid}: not in the story: {quote!r}")
+    testable = sum(c.testable for c in res.criteria)
+    log(f"analyst: {testable} testable criteria, {len(res.questions)} questions for the product owner")
+    return testable > 0
+
+
+def _design(
+    criteria_json: str, spec_text: str, known: set[str], ops: list[Operation], brain: Brain, res: StoryResult, log
+) -> Proposed | None:
+    """2. The designer: cases tied to a criterion, each validated against the spec."""
     try:
         designs = _json_array(
             brain.ask("designer", DESIGNER, f"Criteria:\n{criteria_json}\n\nAPI operations:\n{spec_text}")
         )
-    except (InvalidCase, httpx.HTTPError, KeyError) as exc:
+    except _MODEL_ERRORS as exc:
         res.errors.append(f"designer: {exc}")
-        return res
-
-    proposed: list[tuple[str, TestCase]] = []
+        return None
+    by_id = {o.operation_id: o for o in ops}
+    proposed: Proposed = []
     seen: set[str] = set()
     for item in designs:
-        cid = str(item.get("criterion", "")).strip().upper()
-        name = str(item.get("name") or item.get("manual") or "?")[:60]
-        if cid not in known:
-            res.invalid.append((name, f"names criterion {cid or '(none)'}, which isn't a testable criterion"))
-            continue
-        if "manual" in item:
-            res.manual.append(Manual(cid, str(item["manual"])[:300]))
-            continue
-        op = by_id.get(str(item.get("operation_id", "")))
-        if op is None:
-            res.invalid.append((name, f"unknown operation {item.get('operation_id')!r}"))
-            continue
-        raw = {k: v for k, v in item.items() if k not in {"criterion", "operation_id"}}
-        try:
-            case = validate(raw, op)
-        except InvalidCase as exc:
-            res.invalid.append((name, str(exc)))
-            continue
-        if case.key() in seen:
-            res.invalid.append((case.name, "duplicate of another case"))
-            continue
-        seen.add(case.key())
-        case.why = f"{cid}: {case.why}"[:200]
-        proposed.append((cid, case))
+        found = _accept(item, known, by_id, seen, res)
+        if found is not None:
+            proposed.append(found)
     log(f"designer: {len(proposed)} cases, {len(res.manual)} manual checks, {len(res.invalid)} rejected")
+    return proposed
 
-    # 3. The reviewer: advice for a human. Coverage below doesn't depend on it.
+
+def _accept(
+    item: dict, known: set[str], by_id: dict[str, Operation], seen: set[str], res: StoryResult
+) -> tuple[str, TestCase] | None:
+    """One design item: a case to run, or None (a manual check, or rejected with the reason kept)."""
+    cid = str(item.get("criterion", "")).strip().upper()
+    name = str(item.get("name") or item.get("manual") or "?")[:60]
+    if cid not in known:
+        res.invalid.append((name, f"names criterion {cid or '(none)'}, which isn't a testable criterion"))
+        return None
+    if "manual" in item:
+        res.manual.append(Manual(cid, str(item["manual"])[:300]))
+        return None
+    op = by_id.get(str(item.get("operation_id", "")))
+    if op is None:
+        res.invalid.append((name, f"unknown operation {item.get('operation_id')!r}"))
+        return None
+    try:
+        case = validate({k: v for k, v in item.items() if k not in {"criterion", "operation_id"}}, op)
+    except InvalidCase as exc:
+        res.invalid.append((name, str(exc)))
+        return None
+    if case.key() in seen:
+        res.invalid.append((case.name, "duplicate of another case"))
+        return None
+    seen.add(case.key())
+    case.why = f"{cid}: {case.why}"[:200]
+    return cid, case
+
+
+def _review(criteria_json: str, spec_text: str, proposed: Proposed, brain: Brain, res: StoryResult) -> None:
+    """3. The reviewer: advice for a human. Coverage doesn't depend on it."""
     design_json = json.dumps(
         [{"criterion": cid, "name": c.name, "expect_status": c.expect_status, "body": c.body} for cid, c in proposed]
     )
+    prompt = f"Criteria:\n{criteria_json}\n\nCases:\n{design_json}\n\nSpec:\n{spec_text}"
     try:
-        for note in _json_array(
-            brain.ask(
-                "reviewer", REVIEWER, f"Criteria:\n{criteria_json}\n\nCases:\n{design_json}\n\nSpec:\n{spec_text}"
-            )
-        ):
+        for note in _json_array(brain.ask("reviewer", REVIEWER, prompt)):
             res.notes.append((str(note.get("about", ""))[:60], str(note.get("note", ""))[:300]))
-    except (InvalidCase, httpx.HTTPError, KeyError) as exc:
+    except _MODEL_ERRORS as exc:
         res.errors.append(f"reviewer: {exc}")
 
-    # 4. Prove each case against the live API.
+
+def _prove(proposed: Proposed, base_url: str, runs: int, res: StoryResult, log) -> None:
+    """4. Run each case `runs` times against the live API: kept, flaky, or for review."""
     with httpx.Client(base_url=base_url, timeout=15) as client:
         for cid, case in proposed:
             outcomes = [execute(case, client) for _ in range(runs)]
@@ -277,7 +304,6 @@ def run_team(
             else:
                 res.flaky.append((cid, Flagged(case, [f"passed {passes}/{runs} runs"])))
                 log(f"  ~ flaky     {cid} {case.name}")
-    return res
 
 
 class FakeTeam:
