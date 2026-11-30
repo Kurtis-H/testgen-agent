@@ -9,14 +9,28 @@ from pathlib import Path
 
 from testgen_agent import __version__
 from testgen_agent.agent import Result, finish
-from testgen_agent.cli import md_escape
+from testgen_agent.cli import md_escape, parse_mutants, write_report
 from testgen_agent.spec import load_spec, operations
 from testgen_agent.story import FakeTeam, OllamaBrain, StoryResult, run_team
 
 
 def report(res: StoryResult, model: str, mutants: dict[str, list[str]]) -> str:
-    covered = [c for c in res.criteria if c.testable and res.coverage(c) == "covered"]
+    sections = [
+        _traceability(res, model),
+        _questions(res),
+        _review(res),
+        _manual(res),
+        _mutants(mutants),
+        _notes(res),
+        _dropped(res),
+        _errors(res),
+    ]
+    return "\n".join(line for section in sections for line in section) + "\n"
+
+
+def _traceability(res: StoryResult, model: str) -> list[str]:
     testable = [c for c in res.criteria if c.testable]
+    covered = [c for c in testable if res.coverage(c) == "covered"]
     lines = [
         "## story2tests report",
         "",
@@ -28,41 +42,84 @@ def report(res: StoryResult, model: str, mutants: dict[str, list[str]]) -> str:
         "| Criterion | From the story | Tests kept | Status |",
         "|---|---|---|---|",
     ]
+    labels = {"covered": "covered", "manual": "manual check", "gap": "**gap**"}
     for c in res.criteria:
         tests = ", ".join(f"`{t.name}`" for t in res.cases.get(c.id, [])) or "-"
-        status = {"covered": "covered", "manual": "manual check", "gap": "**gap**"}[res.coverage(c)]
-        if not c.testable:
-            status = "**question**"
+        status = labels[res.coverage(c)] if c.testable else "**question**"
         lines.append(f"| {c.id} | {md_escape(c.quote)} | {tests} | {status} |")
-    lines.append("")
-    if res.questions:
-        lines += ["### Questions for the product owner", ""]
-        lines += [f"- **{c.id}** ({md_escape(c.quote)}): {md_escape(c.question)}" for c in res.questions] + [""]
-    if res.review:
-        lines += ["### Needs human review", "", "Failed every run: a bug in the API, or a wrong expectation.", ""]
-        lines += ["| Criterion | Test | Problem |", "|---|---|---|"]
-        for cid, f in res.review:
-            lines.append(f"| {cid} | `{f.case.name}` | {md_escape('; '.join(f.problems))} |")
-        lines.append("")
-    if res.manual:
-        lines += ["### Manual checks", ""] + [f"- **{m.criterion}**: {md_escape(m.steps)}" for m in res.manual] + [""]
-    if mutants:
-        caught = sum(bool(f) for f in mutants.values())
-        lines += [f"### Mutation score: {caught} of {len(mutants)} caught", "", "| Mutant | Caught by |", "|---|---|"]
-        for name, failing in mutants.items():
-            lines.append(f"| {md_escape(name)} | {md_escape(', '.join(failing[:3])) or '**survived**'} |")
-        lines.append("")
-    if res.notes:
-        lines += ["### Reviewer notes", ""] + [f"- **{md_escape(a)}**: {md_escape(n)}" for a, n in res.notes] + [""]
-    if res.invented or res.invalid or res.flaky:
-        lines += ["### Dropped", ""]
-        lines += [f"- {cid}: invented, its quote isn't in the story: {md_escape(q)}" for cid, q in res.invented]
-        lines += [f"- `{md_escape(n)}`: {md_escape(r)}" for n, r in res.invalid]
-        lines += [f"- `{f.case.name}` ({cid}): flaky, {f.problems[0]}" for cid, f in res.flaky]
-        lines.append("")
-    if res.errors:
-        lines += ["### Errors", ""] + [f"- {md_escape(e)}" for e in res.errors] + [""]
-    return "\n".join(lines) + "\n"
+    return [*lines, ""]
+
+
+def _questions(res: StoryResult) -> list[str]:
+    if not res.questions:
+        return []
+    items = [f"- **{c.id}** ({md_escape(c.quote)}): {md_escape(c.question)}" for c in res.questions]
+    return ["### Questions for the product owner", "", *items, ""]
+
+
+def _review(res: StoryResult) -> list[str]:
+    if not res.review:
+        return []
+    rows = [f"| {cid} | `{f.case.name}` | {md_escape('; '.join(f.problems))} |" for cid, f in res.review]
+    return [
+        "### Needs human review",
+        "",
+        "Failed every run: a bug in the API, or a wrong expectation.",
+        "",
+        "| Criterion | Test | Problem |",
+        "|---|---|---|",
+        *rows,
+        "",
+    ]
+
+
+def _manual(res: StoryResult) -> list[str]:
+    if not res.manual:
+        return []
+    return ["### Manual checks", "", *[f"- **{m.criterion}**: {md_escape(m.steps)}" for m in res.manual], ""]
+
+
+def _mutants(mutants: dict[str, list[str]]) -> list[str]:
+    if not mutants:
+        return []
+    caught = sum(bool(f) for f in mutants.values())
+    rows = [
+        f"| {md_escape(name)} | {md_escape(', '.join(failing[:3])) or '**survived**'} |"
+        for name, failing in mutants.items()
+    ]
+    return [
+        f"### Mutation score: {caught} of {len(mutants)} caught",
+        "",
+        "| Mutant | Caught by |",
+        "|---|---|",
+        *rows,
+        "",
+    ]
+
+
+def _notes(res: StoryResult) -> list[str]:
+    if not res.notes:
+        return []
+    return ["### Reviewer notes", "", *[f"- **{md_escape(a)}**: {md_escape(n)}" for a, n in res.notes], ""]
+
+
+def _dropped(res: StoryResult) -> list[str]:
+    if not (res.invented or res.invalid or res.flaky):
+        return []
+    return [
+        "### Dropped",
+        "",
+        *[f"- {cid}: invented, its quote isn't in the story: {md_escape(q)}" for cid, q in res.invented],
+        *[f"- `{md_escape(n)}`: {md_escape(r)}" for n, r in res.invalid],
+        *[f"- `{f.case.name}` ({cid}): flaky, {f.problems[0]}" for cid, f in res.flaky],
+        "",
+    ]
+
+
+def _errors(res: StoryResult) -> list[str]:
+    if not res.errors:
+        return []
+    return ["### Errors", "", *[f"- {md_escape(e)}" for e in res.errors], ""]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,13 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - a missing or broken input is a usage error
         print(f"story2tests: can't read input: {exc}", file=sys.stderr)
         return 2
-    mutants = {}
-    for m in args.mutant:
-        if "=" not in m:
-            print(f"story2tests: --mutant must be NAME=URL, got {m!r}", file=sys.stderr)
-            return 2
-        name, url = m.split("=", 1)
-        mutants[name] = url
+    mutants = parse_mutants(args.mutant)
+    if mutants is None:
+        print("story2tests: --mutant must be NAME=URL", file=sys.stderr)
+        return 2
 
     brain = FakeTeam() if args.provider == "fake" else OllamaBrain(args.model, args.ollama_url)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731
@@ -104,13 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     written = finish(Result(kept=res.kept), args.out, args.base_url, mutants, log)
 
     text = report(res, brain.model, written.mutants)
-    if args.md:
-        Path(args.md).write_text(text, encoding="utf-8")
-        if os.getenv("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-                fh.write(text)
-    else:
-        print(text)
+    write_report(text, args.md)
 
     if written.pytest_ok is False:
         print("story2tests: generated tests failed when re-run - not trustworthy", file=sys.stderr)
