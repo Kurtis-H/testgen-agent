@@ -68,6 +68,26 @@ No GPU? `--provider fake` uses a scripted planner that makes realistic mistakes 
 - Generated suite re-runs green
 - **Mutation score 4/5.** The survivor is SIGNUP-2 (passwords of exactly 8 characters rejected), because no proposal tested the boundary. That's the gap to fill by hand, and the reason boundary-value analysis is still a person's job.
 
+## From a user story: an agent team
+
+`story2tests` starts one step earlier, from a user story instead of a spec. Three agents each do one job, and code checks their work between steps:
+
+| Role | Its job | What code checks after it |
+|---|---|---|
+| **Analyst** | Lists the story's acceptance criteria, each with the exact words it comes from. Marks vague ones ("should feel quick") as questions for the product owner. | Each quote must really be in the story. A criterion the analyst made up is dropped, and so is every test written for it. |
+| **Test designer** | Designs positive, negative and boundary cases for each criterion, as JSON. A check that needs several requests becomes a manual check rather than a fake test. | Each case must name a real criterion and pass the same spec validation as `testgen`. Then it runs 3 times: kept, flaky or sent to review, never "fixed". |
+| **Reviewer** | Reads the design like a QA lead: missing negatives, boundaries, and places where the story and the spec disagree. | Nothing: its notes go to a human. Coverage is computed from the tests that were kept, so the reviewer can't mark a criterion covered. |
+
+```bash
+story2tests --story examples/stories/signup.md --spec examples/bug-hunt-lab.openapi.json \
+  --base-url http://127.0.0.1:3000 --out story_tests --md story-report.md --require-coverage \
+  --mutant SIGNUP-1=http://127.0.0.1:3001 --mutant SIGNUP-2=http://127.0.0.1:3002
+```
+
+The report is a traceability matrix: each criterion, the words it came from, the tests that cover it, and whether it's covered, a manual check, a gap or a question. See [`examples/story-report.md`](examples/story-report.md), from the scripted team against bug-hunt-lab. In that run the code dropped a rule the analyst invented ("must contain a number"), three bad cases, and sent a wrong expectation to review. The kept tests catch both signup mutants, including the password-length boundary that the single-agent planner above missed.
+
+`--require-coverage` fails the run when a testable criterion has no kept test, so it can gate a pull request. CI runs the scripted team; `--provider ollama --model <model>` runs every role on one free local model.
+
 ## Design decisions
 
 - **JSON proposals over generated code.** It costs some flexibility (no custom setup steps yet) and buys safety plus easy review: each test is one readable record.
