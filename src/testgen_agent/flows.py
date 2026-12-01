@@ -93,7 +93,8 @@ def validate_flow(raw: dict, ops: dict[str, Operation]) -> Flow:
         save = item.get("save") or {}
         if not isinstance(save, dict) or not all(NAME.match(k) and isinstance(v, str) for k, v in save.items()):
             raise InvalidCase(f"step {i}: save must map names to dot paths in the response")
-        refs = {m for s in _strings([params, auth, item.get("body"), item.get("query")]) for m in SAVED.findall(s)}
+        used = [params, auth, item.get("body"), item.get("query"), item.get("expect_json")]
+        refs = {m for s in _strings(used) for m in SAVED.findall(s)}
         if refs - saved:
             raise InvalidCase(f"step {i} uses {sorted(refs - saved)} before a step saves it")
         case_raw = {k: v for k, v in item.items() if k not in STEP_KEYS}
@@ -160,7 +161,12 @@ def execute_flow(flow: Flow, client: httpx.Client) -> Outcome:
         if body is not None:
             for path, expected in c.expect_json.items():
                 actual = get_path(body, path)
-                if actual is _MISSING or actual != run.fill(expected):
+                try:
+                    wanted = run.fill(expected)
+                except KeyError as exc:  # validate_flow refuses this; a hand-edited plan might not
+                    problems.append(f"{where}: {path}: expects {{{{saved.{exc.args[0]}}}}}, which nothing saved")
+                    continue
+                if actual is _MISSING or actual != wanted:
                     shown = "missing" if actual is _MISSING else repr(actual)
                     problems.append(f"{where}: {path}: got {shown}, expected {expected!r}")
             for name, path in step.save.items():

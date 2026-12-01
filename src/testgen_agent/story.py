@@ -36,7 +36,7 @@ from typing import Protocol
 import httpx
 
 from testgen_agent.agent import Flagged
-from testgen_agent.cases import InvalidCase, TestCase, validate
+from testgen_agent.cases import InvalidCase, TestCase, _identifier, validate
 from testgen_agent.executor import execute
 from testgen_agent.flows import Flow, execute_flow, validate_flow
 from testgen_agent.github import PullRequest, links_issue
@@ -356,10 +356,12 @@ def _design(
         if not isinstance(item, dict):
             res.invalid.append(("?", "not a JSON object"))
             continue
-        before = len(res.invalid)
+        before, trims = len(res.invalid), len(res.trimmed)
         _route(item, known, by_id, ui, seen, res)
         new = res.invalid[before:]
         del res.invalid[before:]
+        if new:  # not kept, so nothing was dropped from a test that runs
+            del res.trimmed[trims:]
         for name, reason in new:
             if reason == "duplicate of another case":
                 res.invalid.append((name, reason))  # nothing to fix
@@ -367,6 +369,10 @@ def _design(
                 rejected.append((item, name, reason))
     if rejected:
         _repair(system, criteria_json, context, known, by_id, ui, seen, rejected, brain, res, log)
+    # Report each dropped assertion once, and only for cases that were kept: a case that was
+    # rejected, or replaced by its repair, never ran with or without it.
+    accepted = {c.name for _, c in res.proposed} | {f.name for _, f in res.proposed_flows}
+    res.trimmed = [t for t in dict.fromkeys(res.trimmed) if _identifier(t[0]) in accepted]
     for name, assertion in res.trimmed:
         log(f"  - unstated  {name}: dropped {assertion}")
     log(
