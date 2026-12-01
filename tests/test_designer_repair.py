@@ -178,3 +178,36 @@ def test_a_nested_guess_drops_the_whole_assertion():
     }
     res = plan_team(STORY, OPS, Team(designer=[guess]))
     assert res.proposed[0][1].expect_json == {} and len(res.trimmed) == 1
+
+
+def test_a_dropped_assertion_is_reported_once_and_only_for_a_kept_case():
+    guess = {
+        **LOGIN,
+        "name": "wrong_password_refused",
+        "operation_id": "login",
+        "body": {"username": "alice", "password": "nope"},
+        "expect_status": 401,
+        "expect_json": {"detail": "Invalid credentials"},
+    }
+    rejected_guess = {**guess, "name": "guess_on_a_bad_status", "expect_status": 418}
+    res = plan_team(STORY, OPS, Team(designer=[guess, guess, rejected_guess], repair=[guess]))
+    assert res.trimmed == [("wrong_password_refused", 'detail = "Invalid credentials"')]
+
+
+def test_a_step_cant_expect_a_value_before_a_step_saves_it():
+    login_checks_its_own_token = {
+        "criterion": "AC-1",
+        "name": "token_compared_to_itself",
+        "flow": [
+            {
+                "operation_id": "login",
+                "body": LOGIN["body"],
+                "expect_status": 200,
+                "expect_json": {"token": "{{saved.token}}"},
+                "save": {"token": "token"},
+            }
+        ],
+    }
+    res = plan_team(STORY, OPS, Team(designer=[login_checks_its_own_token]))
+    assert res.proposed_flows == []
+    assert res.invalid == [("token_compared_to_itself", "step 1 uses ['token'] before a step saves it")]
