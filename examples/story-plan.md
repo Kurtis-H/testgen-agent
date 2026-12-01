@@ -26,16 +26,16 @@ Team on `fake-team`. Nothing has run yet.
 - **AC-5** `age_13_accepted`: signup with `{"name": "Ada", "email": "{{unique_email}}", "password": "correcthorse", "confirm": "correcthorse", "age": 13}`, expect 201
 - **AC-5** `age_12_refused`: signup with `{"name": "Ada", "email": "{{unique_email}}", "password": "correcthorse", "confirm": "correcthorse", "age": 12}`, expect 400
 
+### Multi-step flows
+
+- **AC-6** `second_signup_with_the_same_email_refused`: signup() with {"name": "Ada", "email": "{{unique_email}}", "password": "correcthorse", "confirm": "correcthorse", "age": 30} expect 201; then signup() with {"name": "Bea", "email": "{{unique_email}}", "password": "correcthorse", "confirm": "correcthorse", "age": 30} expect 409
+
 ### Browser cases
 
 - **AC-1** `signup_page_welcomes_a_new_shopper`: open /signup.html; fill Name with 'Ada'; fill Email with '{{unique_email}}'; fill Password with 'correcthorse'; fill Confirm password with 'correcthorse'; fill Age with '30'; click Create account; result shows 'Welcome, Ada'
 - **AC-2** `signup_page_explains_a_bad_email`: open /signup.html; fill Name with 'Ada'; fill Email with 'ada@example'; fill Password with 'correcthorse'; fill Confirm password with 'correcthorse'; fill Age with '30'; click Create account; email-error shows 'Enter a valid email address'
 - **AC-3** `fixing_a_short_password_clears_its_error`: open /signup.html; fill Name with 'Ada'; fill Email with '{{unique_email}}'; fill Password with 'abcdefg'; fill Confirm password with 'abcdefg'; fill Age with '30'; click Create account; password-error shows 'at least 8'; fill Password with 'abcdefgh'; fill Confirm password with 'abcdefgh'; click Create account; password-error is empty; result shows 'Welcome'
 - **AC-5** `signup_page_refuses_a_12_year_old`: open /signup.html; fill Name with 'Ada'; fill Email with '{{unique_email}}'; fill Password with 'correcthorse'; fill Confirm password with 'correcthorse'; fill Age with '12'; click Create account; age-error shows '13 to 120'
-
-### Manual checks
-
-- **AC-6**: Sign up with an email, then sign up again with the same email in different case; expect 409 the second time.
 
 ### Reviewer notes
 
@@ -44,7 +44,7 @@ Team on `fake-team`. Nothing has run yet.
 - **AC-3**: The browser case fixes a short password and submits again; also check that the other fields' errors clear.
 - **AC-5**: The spec says age 13 to 120, but the story only gives a minimum. Ask whether 121 should be refused, then add a case.
 - **AC-4**: Add a case where the confirmation differs only in letter case.
-- **AC-6**: Needs two requests, so it can't be one generated case; keep the manual check.
+- **AC-6**: The flow signs up twice with one address. Also try the same address in different letter case.
 
 ### Dropped by the checks
 

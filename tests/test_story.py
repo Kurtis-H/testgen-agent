@@ -20,6 +20,7 @@ class Signup(BaseHTTPRequestHandler):
     """bug-hunt-lab's signup rules, enough for the example story."""
 
     bug: str = ""
+    emails: set = set()
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
@@ -35,8 +36,11 @@ class Signup(BaseHTTPRequestHandler):
             and isinstance(body.get("age"), int)
             and 13 <= body["age"] <= 120
         )
-        data = json.dumps({"name": body.get("name")} if ok else {"errors": {}}).encode()
-        self.send_response(201 if ok else 400)
+        taken = ok and email.lower() in self.emails
+        if ok and not taken:
+            self.emails.add(email.lower())
+        data = json.dumps({"name": body.get("name")} if ok and not taken else {"errors": {}}).encode()
+        self.send_response(409 if taken else 201 if ok else 400)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -47,7 +51,7 @@ class Signup(BaseHTTPRequestHandler):
 
 
 def serve(bug: str = "") -> tuple[HTTPServer, str]:
-    handler = type("H", (Signup,), {"bug": bug})
+    handler = type("H", (Signup,), {"bug": bug, "emails": set()})
     server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_port}"
@@ -156,8 +160,17 @@ def test_a_wrong_expectation_goes_to_review_unchanged(api, ops):
     assert flagged.problems == ["status 400, expected 201"]
 
 
-def test_a_check_needing_several_requests_is_listed_for_a_human(api, ops):
+def test_two_requests_become_a_flow_and_cover_the_criterion(api, ops):
     res = run_team(STORY, ops, FakeTeam(), api)
+    (flow,) = res.flows["AC-6"]
+    assert [s.case.expect_status for s in flow.steps] == [201, 409]
+    assert res.manual == []
+
+
+def test_a_check_no_request_can_make_is_listed_for_a_human(api, ops):
+    design = [d for d in SIGNUP_SCRIPT["designer"] if d.get("criterion") != "AC-6"]
+    design.append({"criterion": "AC-6", "manual": "Ask support to merge two accounts."})
+    res = run_team(STORY, ops, Scripted(designer=design), api)
     assert [m.criterion for m in res.manual] == ["AC-6"]
     assert (
         next(c for c in res.criteria if c.id == "AC-6")
@@ -245,11 +258,12 @@ def test_the_command_writes_a_traceability_report_and_scores_mutants(api, tmp_pa
         short.shutdown()
     text = md.read_text()
     assert code == 0
-    assert "**5 of 6 testable criteria covered**" in text
+    assert "**6 of 6 testable criteria covered**" in text  # AC-6 by a two-request flow
     assert "| AC-7 | Signing up should feel quick | - | **question** |" in text
     assert "Mutation score: 2 of 2 caught" in text
     assert "AC-8: invented" in text
     assert (tmp_path / "out" / "test_signup.py").exists()
+    assert "def test_flow_second_signup_with_the_same_email_refused" in (tmp_path / "out" / "test_flows.py").read_text()
 
 
 def test_require_coverage_fails_on_a_gap(api, tmp_path, monkeypatch):

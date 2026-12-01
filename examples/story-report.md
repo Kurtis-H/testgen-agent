@@ -1,10 +1,10 @@
 ## story2tests report
 
-Team on `fake-team` · 7 criteria · 8 API and 4 browser tests kept · **5 of 6 testable criteria covered**
+Team on `fake-team` · 7 criteria · 8 API, 1 multi-step and 4 browser tests kept · **6 of 6 testable criteria covered**
 
 - Story: example/shop#12
 - Pull request: example/shop#13
-- Plan approved by **Example run (scripted team)** at 2026-11-30T23:01:27Z, before it ran
+- Plan approved by **Example run (scripted team)** at 2026-12-01T15:36:47Z, before it ran
 - Results: awaiting sign-off (`story2tests approve results.json --by NAME`)
 
 ### Traceability
@@ -16,7 +16,7 @@ Team on `fake-team` · 7 criteria · 8 API and 4 browser tests kept · **5 of 6 
 | AC-3 | The password must be at least 8 characters | `password_of_exactly_8_accepted`, `password_of_7_refused`, `ui: fixing_a_short_password_clears_its_error` | covered |
 | AC-4 | The password and its confirmation must match | `mismatched_confirmation_refused` | covered |
 | AC-5 | Shoppers must be 13 or older | `age_13_accepted`, `age_12_refused`, `ui: signup_page_refuses_a_12_year_old` | covered |
-| AC-6 | Only one account can use an email address | - | manual check |
+| AC-6 | Only one account can use an email address | `flow: second_signup_with_the_same_email_refused` | covered |
 | AC-7 | Signing up should feel quick | - | **question** |
 
 ### Questions for the product owner
@@ -30,10 +30,6 @@ Failed every run: a bug in the API, or a wrong expectation.
 | Criterion | Test | Problem |
 |---|---|---|
 | AC-1 | `blank_name_accepted` | status 400, expected 201 |
-
-### Manual checks
-
-- **AC-6**: Sign up with an email, then sign up again with the same email in different case; expect 409 the second time.
 
 ### Mutation score: 3 of 3 caught
 
@@ -61,7 +57,7 @@ A screenshot after every step of the last of the 3 runs. This saved example keep
 - **AC-3**: The browser case fixes a short password and submits again; also check that the other fields' errors clear.
 - **AC-5**: The spec says age 13 to 120, but the story only gives a minimum. Ask whether 121 should be refused, then add a case.
 - **AC-4**: Add a case where the confirmation differs only in letter case.
-- **AC-6**: Needs two requests, so it can't be one generated case; keep the manual check.
+- **AC-6**: The flow signs up twice with one address. Also try the same address in different letter case.
 
 ### Dropped
 

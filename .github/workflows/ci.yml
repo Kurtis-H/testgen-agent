@@ -132,3 +132,49 @@ jobs:
             results.json
             story_tests/
             story-report.md
+
+  # Multi-step flows with sign-in, against vuln-shop: the IDOR bug (VULN-02, any
+  # signed-in user can read any order) needs a test that signs in as one user and
+  # asks for another's order. The secure build must pass and the vulnerable one
+  # must be caught.
+  story-flows:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/vuln-shop
+          path: vuln-shop
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Start vuln-shop, secure and vulnerable
+        working-directory: vuln-shop
+        run: |
+          python -m venv /tmp/vs && /tmp/vs/bin/pip install -q -r requirements.txt
+          start() { VULN_MODE=$1 DB_PATH=/tmp/$1.db nohup /tmp/vs/bin/python -m uvicorn app.run:app --port $2 > /dev/null 2>&1 & }
+          start secure 8001; start vulnerable 8002
+          for p in 8001 8002; do
+            for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$p/health" > /dev/null && break; sleep 0.5; done
+          done
+      - name: The spec in examples/ matches the running app
+        run: |
+          curl -sf http://127.0.0.1:8001/openapi.json | python -m json.tool > live.json
+          diff -u examples/vuln-shop.openapi.json live.json
+      - name: Orders are private (scripted team - no GPU in CI)
+        run: |
+          story2tests --story examples/stories/private-orders.md --spec examples/vuln-shop.openapi.json \
+            --base-url http://127.0.0.1:8001 --provider fake --out flow_tests --md flows-report.md \
+            --require-coverage --mutant VULN-02=http://127.0.0.1:8002
+          grep -q "Mutation score: 1 of 1 caught" flows-report.md
+          grep -q "| VULN-02 | test_flow_alice_cannot_read_bob_s_order |" flows-report.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: flow-tests
+          path: |
+            flow_tests/
+            flows-report.md
+
