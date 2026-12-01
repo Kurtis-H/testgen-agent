@@ -124,10 +124,12 @@ Against [vuln-shop](https://github.com/Kurtis-H/vuln-shop), from a five-line ["o
 ```python
 def test_flow_alice_cannot_read_bob_s_order(client):
     run = Run()
-    r = client.request('POST', '/api/login', json=run.fill({'username': 'alice', 'password': 'alice123'}))
+    r = client.request("POST", "/api/login", json=run.fill({"username": "alice", "password": "alice123"}))
     assert r.status_code == 200, r.text
-    run.saved['token'] = get_path(r.json(), 'token')
-    r = client.request('GET', run.path('/api/orders/{order_id}', {'order_id': 2}), headers=run.bearer('{{saved.token}}'))
+    run.saved["token"] = get_path(r.json(), "token")
+    r = client.request(
+        "GET", run.path("/api/orders/{order_id}", {"order_id": 2}), headers=run.bearer("{{saved.token}}")
+    )
     assert r.status_code == 404, r.text
 ```
 
