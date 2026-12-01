@@ -79,11 +79,30 @@ Steps, one verb each: {"goto": "/path"}, {"fill": {"label": "Field label", "valu
 {"click": {"button": "Button name"}}, {"expect_text": {"testid": "id", "contains": "text"}}, {"expect_empty": {"testid": "id"}}.
 Start with goto, end with a check, and only use the labels, buttons and test ids listed for the pages below."""
 
+REPAIR = """Some of the test cases you designed were rejected before running. Each comes with its reason.
+Return a JSON array of corrected cases, in the same format as before, for the ones you can fix.
+Leave out any you can't fix. Use only the operations, status codes and test data given. Return ONLY the JSON array."""
+
+TEST_DATA = re.compile(r"^#{2,3}\s*test data\s*$(.*?)(?=^#{1,3}\s|\Z)", re.I | re.M | re.S)
+MAX_TEST_DATA_CHARS = 1500
+
 REVIEWER = """You are a QA lead reviewing a test design against its user story.
 You get the criteria and the proposed cases as JSON. Return a JSON array of notes:
 {"about": "AC-2" or a case name, "note": "what's missing or wrong"}
 Look for: criteria with no negative case, missing boundaries, cases that test something the story never says,
 and places where the story and the API spec disagree. Return [] if the design is sound. Return ONLY the JSON array."""
+
+
+def split_test_data(story: str) -> tuple[str, str]:
+    """The story without its "## Test data" section, and that section's text.
+
+    Test data (accounts, records that already exist) is for the designer, who needs
+    real values to sign in with. The analyst never sees it, so it can't become a criterion.
+    """
+    m = TEST_DATA.search(story)
+    if not m:
+        return story, ""
+    return (story[: m.start()] + story[m.end() :]).strip() + "\n", m.group(1).strip()[:MAX_TEST_DATA_CHARS]
 
 
 class Brain(Protocol):
@@ -252,12 +271,14 @@ def plan_team(
     propose browser cases. pr: the pull request, as context for the designer and reviewer.
     """
     res = StoryResult()
-    story = story[:MAX_STORY_CHARS]
+    story, data = split_test_data(story[:MAX_STORY_CHARS])
     if not _analyze(story, brain, res, log):
         return res
     testable = [c for c in res.criteria if c.testable]
     criteria_json = json.dumps([{"id": c.id, "text": c.text} for c in testable], indent=1)
     context = "\n\n".join(o.describe() for o in ops)
+    if data:
+        context += "\n\nTest data that already exists (use these exact values):\n" + data
     if pr is not None:
         context += "\n\nWhat the pull request changes:\n" + pr.describe()
         _check_pr(pr, issue, res, log)
@@ -327,21 +348,99 @@ def _design(
         return False
     by_id = {o.operation_id: o for o in ops}
     seen: set[str] = set()
+    rejected = []  # (item, name, reason): sent back once for repair
     for item in designs:
-        if "ui" in item:
-            _accept_ui(item, known, ui, seen, res)
+        if not isinstance(item, dict):
+            res.invalid.append(("?", "not a JSON object"))
             continue
-        if "flow" in item:
-            _accept_flow(item, known, by_id, seen, res)
-            continue
-        found = _accept(item, known, by_id, seen, res)
-        if found is not None:
-            res.proposed.append(found)
+        before = len(res.invalid)
+        _route(item, known, by_id, ui, seen, res)
+        new = res.invalid[before:]
+        del res.invalid[before:]
+        for name, reason in new:
+            if reason == "duplicate of another case":
+                res.invalid.append((name, reason))  # nothing to fix
+            else:
+                rejected.append((item, name, reason))
+    if rejected:
+        _repair(system, criteria_json, context, known, by_id, ui, seen, rejected, brain, res, log)
     log(
         f"designer: {len(res.proposed)} API cases, {len(res.proposed_flows)} flows, {len(res.proposed_ui)} browser cases, "
         f"{len(res.manual)} manual checks, {len(res.invalid)} rejected"
     )
     return True
+
+
+def _route(
+    item: dict, known: set[str], by_id: dict[str, Operation], ui: bool, seen: set[str], res: StoryResult
+) -> None:
+    """One designed item to its checker: a browser case, a flow, or a single API case."""
+    if "ui" in item:
+        _accept_ui(item, known, ui, seen, res)
+        return
+    if "flow" not in item and item.get("path_params"):
+        # One request to a path with {placeholders} is a one-step flow: flows fill them in.
+        item = {
+            "criterion": item.get("criterion"),
+            "name": item.get("name"),
+            "why": item.get("why", ""),
+            "flow": [{k: v for k, v in item.items() if k not in {"criterion", "name", "why"}}],
+        }
+    if "flow" in item:
+        _accept_flow(item, known, by_id, seen, res)
+        return
+    found = _accept(item, known, by_id, seen, res)
+    if found is not None:
+        res.proposed.append(found)
+
+
+def _repair(
+    system: str,
+    criteria_json: str,
+    context: str,
+    known: set[str],
+    by_id: dict[str, Operation],
+    ui: bool,
+    seen: set[str],
+    rejected: list[tuple[dict, str, str]],
+    brain: Brain,
+    res: StoryResult,
+    log,
+) -> None:
+    """One round: show the designer its rejected cases and why, and check what comes back the same way.
+
+    A case it can't fix keeps its first reason. There is no second round: a model
+    that can't follow the rules after being told why is a finding, not a loop.
+    """
+    shown = json.dumps([{"case": item, "rejected_because": reason} for item, _, reason in rejected], indent=1)
+    try:
+        fixed = _json_array(
+            brain.ask(
+                "repair",
+                system + "\n\n" + REPAIR,
+                f"Criteria:\n{criteria_json}\n\nAPI operations:\n{context}\n\nRejected cases:\n{shown}",
+            )
+        )
+    except _MODEL_ERRORS as exc:
+        res.errors.append(f"designer repair: {exc}")
+        fixed = []
+    accepted_before = len(res.proposed) + len(res.proposed_flows) + len(res.proposed_ui)
+    returned = set()
+    for item in fixed:
+        if not isinstance(item, dict):
+            continue
+        returned.add(str(item.get("name") or item.get("manual") or "?")[:60])
+        _route(item, known, by_id, ui, seen, res)
+    repaired = len(res.proposed) + len(res.proposed_flows) + len(res.proposed_ui) - accepted_before
+    accepted = (
+        {c.name for _, c in res.proposed}
+        | {f.name for _, f in res.proposed_flows}
+        | {u.name for _, u in res.proposed_ui}
+    )
+    for _, name, reason in rejected:
+        if name not in returned and name not in accepted:
+            res.invalid.append((name, reason))
+    log(f"designer: repaired {repaired} of {len(rejected)} rejected cases")
 
 
 def _accept_flow(item: dict, known: set[str], by_id: dict[str, Operation], seen: set[str], res: StoryResult) -> None:
@@ -555,6 +654,8 @@ SIGNUP_SCRIPT: dict[str, list[dict]] = {
         {"criterion": "AC-9", "operation_id": "signup", "name": "nickname is optional", "body": _signup(), "expect_status": 201},
         {"criterion": "AC-1", "operation_id": "createUser", "name": "admin creates account", "body": _signup(), "expect_status": 201},
     ],
+    # The scripted designer fixes nothing it gets back, so its mistakes stay visible.
+    "repair": [],
     "reviewer": [
         {"about": "AC-3", "note": "The browser case fixes a short password and submits again; also check that the other fields' errors clear."},
         {"about": "AC-5", "note": "The spec says age 13 to 120, but the story only gives a minimum. Ask whether 121 should be refused, then add a case."},
@@ -628,6 +729,8 @@ ORDERS_SCRIPT: dict[str, list[dict]] = {
         {"criterion": "AC-3", "name": "read an order", "why": "designer left out the order id", "flow": [_login("alice", "alice123"), {"operation_id": "get_order", "auth": "{{saved.token}}", "expect_status": 200}]},
         {"criterion": "AC-6", "manual": "Cancel an order before it ships and check it's gone."},
     ],
+    # The scripted designer fixes nothing it gets back, so its mistakes stay visible.
+    "repair": [],
     "reviewer": [
         {"about": "AC-4", "note": "Also check a signed-in user can't tell order 2 exists from timing or the error text."},
         {"about": "AC-5", "note": "Try an expired or tampered token too, not only a missing one."},

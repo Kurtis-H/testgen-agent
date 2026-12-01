@@ -207,7 +207,7 @@ def test_the_reviewer_cant_change_coverage(api, ops):
 def test_each_role_is_asked_once_in_order(api, ops):
     brain = Scripted()
     run_team(STORY, ops, brain, api)
-    assert brain.asked == ["analyst", "designer", "reviewer"]
+    assert brain.asked == ["analyst", "designer", "repair", "reviewer"]  # repair: some cases were rejected
 
 
 def test_no_testable_criteria_stops_before_the_designer(api, ops):

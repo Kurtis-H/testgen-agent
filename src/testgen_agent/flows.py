@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 import httpx
 
-from testgen_agent.cases import InvalidCase, TestCase, _identifier, validate
+from testgen_agent.cases import InvalidCase, TestCase, _identifier, resolve_operation, validate
 from testgen_agent.executor import _MISSING, Outcome, get_path
 from testgen_agent.spec import Operation
 
@@ -78,7 +78,7 @@ def validate_flow(raw: dict, ops: dict[str, Operation]) -> Flow:
     for i, item in enumerate(steps_raw, 1):
         if not isinstance(item, dict):
             raise InvalidCase(f"step {i} is not an object")
-        op = ops.get(str(item.get("operation_id", "")))
+        op = resolve_operation(item, ops)
         if op is None:
             raise InvalidCase(f"step {i}: unknown operation {item.get('operation_id')!r}")
         params = item.get("path_params") or {}
