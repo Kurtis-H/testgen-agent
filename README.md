@@ -135,6 +135,15 @@ def test_flow_alice_cannot_read_bob_s_order(client):
 
 It passes against secure mode and fails against vulnerable mode. Getting there needed one fix in vuln-shop: its spec didn't list the 401 and 404 it returns, and a generator bound to the spec can only expect what the spec documents.
 
+### When a real model slips
+
+A local model makes slips the scripted team doesn't, so code gives it the same help a new tester would get, and no more:
+
+- **Test data.** A story can end with a `## Test data` section: accounts and records that already exist, such as `alice / alice123 owns order 1`. Only the designer sees it, so it can sign in with real values. The analyst never does, so test data can't turn into a criterion.
+- **Operation names.** A case can name its operation by its id in any letter case, as `POST /api/login`, or by its own method and path. A path alone counts only when one operation has it; code never guesses between two.
+- **One request with path params,** such as reading order 1 without signing in, runs as a one-step flow, which knows how to fill in `{order_id}`.
+- **One repair round.** Rejected cases go back to the designer once, each with the reason it was rejected, and the fixes are checked the same way as before. A case it can't fix keeps its reason in the report. There's no second round: a model that can't follow the rules after being told why is a finding, not a loop.
+
 CI runs this whole flow with the scripted team, including a check that an unapproved plan refuses to run, and requires all three bugs caught. `--provider ollama --model <model>` runs every role on one free local model. Browser cases need `pip install "testgen-agent[ui]"` and `playwright install chromium` (or `PW_CHANNEL=chrome` to use an installed Chrome).
 
 ## Design decisions
@@ -147,6 +156,7 @@ CI runs this whole flow with the scripted team, including a check that an unappr
 ## Roadmap
 
 - [x] Sign-in and multi-step flows (story2tests)
+- [x] Test data and a repair round, for real models (story2tests)
 - [ ] Feed review-list items back to the model with the actual response, so it can explain whether it's a bug
 - [ ] Run [flaky-hunter](https://github.com/Kurtis-H/flaky-hunter) over repeated runs of the generated suite
 

@@ -42,6 +42,34 @@ class InvalidCase(Exception):
     pass
 
 
+def resolve_operation(item: dict, by_id: dict[str, Operation]) -> Operation | None:
+    """The operation a designed case means, forgiving how a model names it.
+
+    In order: its operation_id exactly, then ignoring case, then "METHOD /path"
+    written in operation_id, then the case's own method and path. Never a guess:
+    a path alone counts only when one operation has it.
+    """
+    raw = str(item.get("operation_id") or "").strip()
+    if raw in by_id:
+        return by_id[raw]
+    lowered = {k.lower(): op for k, op in by_id.items()}
+    if raw.lower() in lowered:
+        return lowered[raw.lower()]
+    by_route = {(op.method.upper(), op.path): op for op in by_id.values()}
+    parts = raw.split()
+    if len(parts) == 2 and (parts[0].upper(), parts[1]) in by_route:
+        return by_route[(parts[0].upper(), parts[1])]
+    path = str(item.get("path") or "")
+    method = str(item.get("method") or "").upper()
+    if method and (method, path) in by_route:
+        return by_route[(method, path)]
+    if path and not method:
+        same = [op for op in by_id.values() if op.path == path]
+        if len(same) == 1:
+            return same[0]
+    return None
+
+
 def _identifier(name: str) -> str:
     ident = re.sub(r"\W+", "_", name.strip().lower()).strip("_")[:60]
     return ident if ident and not ident[0].isdigit() else f"case_{ident}"
