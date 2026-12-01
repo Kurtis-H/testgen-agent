@@ -182,6 +182,8 @@ class StoryResult:
     flow_flaky: list[tuple[str, FlowFlagged]] = field(default_factory=list)
     shots: dict[str, list[str]] = field(default_factory=dict)  # UI case name -> screenshots of a passing run
     pr_notes: list[str] = field(default_factory=list)  # code's checks of the PR against the story
+    trimmed: list[tuple[str, str]] = field(default_factory=list)  # (case name, assertion) nothing stated
+    stated: str = field(default="", repr=False)  # the story, spec and test data, lowercased
 
     @property
     def kept(self) -> list[TestCase]:
@@ -279,6 +281,7 @@ def plan_team(
     context = "\n\n".join(o.describe() for o in ops)
     if data:
         context += "\n\nTest data that already exists (use these exact values):\n" + data
+    res.stated = (story + "\n" + context).lower()
     if pr is not None:
         context += "\n\nWhat the pull request changes:\n" + pr.describe()
         _check_pr(pr, issue, res, log)
@@ -364,6 +367,8 @@ def _design(
                 rejected.append((item, name, reason))
     if rejected:
         _repair(system, criteria_json, context, known, by_id, ui, seen, rejected, brain, res, log)
+    for name, assertion in res.trimmed:
+        log(f"  - unstated  {name}: dropped {assertion}")
     log(
         f"designer: {len(res.proposed)} API cases, {len(res.proposed_flows)} flows, {len(res.proposed_ui)} browser cases, "
         f"{len(res.manual)} manual checks, {len(res.invalid)} rejected"
@@ -375,6 +380,8 @@ def _route(
     item: dict, known: set[str], by_id: dict[str, Operation], ui: bool, seen: set[str], res: StoryResult
 ) -> None:
     """One designed item to its checker: a browser case, a flow, or a single API case."""
+    if "ui" not in item:
+        item = _only_stated(item, res)
     if "ui" in item:
         _accept_ui(item, known, ui, seen, res)
         return
@@ -392,6 +399,49 @@ def _route(
     found = _accept(item, known, by_id, seen, res)
     if found is not None:
         res.proposed.append(found)
+
+
+def _leaves(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _leaves(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _leaves(v)]
+    return []
+
+
+def _only_stated(item: dict, res: StoryResult) -> dict:
+    """Drop assertions on text nobody stated. Returns a copy; the status check always stays.
+
+    "Only assert what the story or spec states" is in the designer's instructions, and
+    models still guess exact error messages ("Invalid email format"). A guessed message
+    fails against a correct app and hides whether the rule itself holds. So an expected
+    text must appear in the story, the spec, the test data, or the case's own request
+    (a name sent, then read back), or a placeholder like {{unique_email}}. Numbers and
+    true/false are left alone: nothing to look them up in.
+    """
+    if not res.stated:
+        return item
+
+    def keep(case: dict, name: str) -> dict:
+        expect = case.get("expect_json")
+        if not isinstance(expect, dict):
+            return case
+        sent = json.dumps([case.get("body"), case.get("query"), case.get("path_params")]).lower()
+        kept = {}
+        for path, value in expect.items():
+            unstated = [v for v in _leaves(value) if "{{" not in v and v.strip().lower() not in res.stated + sent]
+            if unstated:
+                res.trimmed.append((name, f"{path} = {json.dumps(value)[:120]}"))
+            else:
+                kept[path] = value
+        return {**case, "expect_json": kept}
+
+    name = str(item.get("name") or "?")[:60]
+    if isinstance(item.get("flow"), list):
+        return {**item, "flow": [keep(s, name) if isinstance(s, dict) else s for s in item["flow"]]}
+    return keep(item, name)
 
 
 def _repair(

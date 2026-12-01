@@ -44,6 +44,7 @@ def report(
         _mutants(mutants),
         _screenshots(res),
         _notes(res),
+        _trimmed(res),
         _dropped(res),
         _errors(res),
     ]
@@ -177,6 +178,19 @@ def _notes(res: StoryResult) -> list[str]:
     if not res.notes:
         return []
     return ["### Reviewer notes", "", *[f"- **{md_escape(a)}**: {md_escape(n)}" for a, n in res.notes], ""]
+
+
+def _trimmed(res: StoryResult) -> list[str]:
+    if not res.trimmed:
+        return []
+    return [
+        "### Assertions removed",
+        "",
+        "Expected text that the story, spec and test data never state. The status check stays.",
+        "",
+        *[f"- `{md_escape(n)}`: {md_escape(a)}" for n, a in res.trimmed],
+        "",
+    ]
 
 
 def _dropped(res: StoryResult) -> list[str]:
