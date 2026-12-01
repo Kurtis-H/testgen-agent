@@ -120,3 +120,61 @@ def test_nothing_rejected_means_no_repair_round():
     team = Team(designer=[{**LOGIN, "operation_id": "login"}])
     plan_team(STORY, OPS, team)
     assert [r for r, _ in team.asked] == ["analyst", "designer", "reviewer"]
+
+
+# --- only assert what someone stated ---------------------------------------------------
+
+
+def test_a_guessed_message_is_dropped_and_the_status_check_stays():
+    guess = {
+        **LOGIN,
+        "name": "wrong_password_refused",
+        "operation_id": "login",
+        "body": {"username": "alice", "password": "nope"},
+        "expect_status": 401,
+        "expect_json": {"detail": "Invalid credentials"},
+    }
+    res = plan_team(STORY, OPS, Team(designer=[guess]))
+    [(_, case)] = res.proposed
+    assert case.expect_status == 401 and case.expect_json == {}
+    assert res.trimmed == [("wrong_password_refused", 'detail = "Invalid credentials"')]
+
+
+def test_stated_text_test_data_and_echoed_values_are_kept():
+    read_back = {
+        "criterion": "AC-3",
+        "name": "alice_sees_her_address",
+        "flow": [
+            {
+                "operation_id": "login",
+                "body": LOGIN["body"],
+                "expect_status": 200,
+                "save": {"token": "token"},
+            },
+            {
+                "operation_id": "get_order",
+                "path_params": {"order_id": 1},
+                "auth": "{{saved.token}}",
+                "expect_status": 200,
+                "expect_json": {
+                    "shipping_address": "123 Alice Lane, Springfield",  # from the test data
+                    "username": "{{unique_name}}",  # a placeholder
+                },
+            },
+        ],
+    }
+    res = plan_team(STORY, OPS, Team(designer=[read_back]))
+    [(_, flow)] = res.proposed_flows
+    assert set(flow.steps[1].case.expect_json) == {"shipping_address", "username"} and res.trimmed == []
+
+
+def test_a_nested_guess_drops_the_whole_assertion():
+    guess = {
+        **LOGIN,
+        "operation_id": "login",
+        "body": {"username": "", "password": ""},
+        "expect_status": 422,
+        "expect_json": {"errors": {"username": "alice", "password": "Password is required"}},
+    }
+    res = plan_team(STORY, OPS, Team(designer=[guess]))
+    assert res.proposed[0][1].expect_json == {} and len(res.trimmed) == 1

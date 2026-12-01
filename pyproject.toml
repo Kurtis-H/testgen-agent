@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "testgen-agent"
-version = "0.4.0"
+version = "0.5.0"
 description = "An AI agent that writes API tests from an OpenAPI spec - and has to prove each one before it's kept."
 readme = "README.md"
 license = { text = "MIT" }
