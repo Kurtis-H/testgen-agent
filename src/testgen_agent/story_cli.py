@@ -18,6 +18,7 @@ from pathlib import Path
 from testgen_agent import __version__
 from testgen_agent.agent import run_pytest
 from testgen_agent.cli import md_escape, parse_mutants, write_report
+from testgen_agent.flows import write_flow_tests
 from testgen_agent.github import load_issue, load_pr
 from testgen_agent.plan import PlanError, approve, load_plan, plan_doc, results_doc
 from testgen_agent.render import write_tests
@@ -54,11 +55,16 @@ def _traceability(
 ) -> list[str]:
     testable = [c for c in res.criteria if c.testable]
     covered = [c for c in testable if res.coverage(c) == "covered"]
-    browser = f" and {len(res.kept_ui)} browser" if res.proposed_ui else ""
+    kinds = [f"{len(res.kept)} API"]
+    if res.proposed_flows:
+        kinds.append(f"{len(res.kept_flows)} multi-step")
+    if res.proposed_ui:
+        kinds.append(f"{len(res.kept_ui)} browser")
+    kept = kinds[0] if len(kinds) == 1 else ", ".join(kinds[:-1]) + " and " + kinds[-1]
     lines = [
         "## story2tests report",
         "",
-        f"Team on `{model}` · {len(res.criteria)} criteria · {len(res.kept)} API{browser} tests kept · "
+        f"Team on `{model}` · {len(res.criteria)} criteria · {kept} tests kept · "
         f"**{len(covered)} of {len(testable)} testable criteria covered**",
     ]
     meta = []
@@ -82,9 +88,9 @@ def _traceability(
     ]
     labels = {"covered": "covered", "manual": "manual check", "gap": "**gap**"}
     for c in res.criteria:
-        names = [f"`{t.name}`" for t in res.cases.get(c.id, [])] + [
-            f"`ui: {t.name}`" for t in res.ui_cases.get(c.id, [])
-        ]
+        names = [f"`{t.name}`" for t in res.cases.get(c.id, [])]
+        names += [f"`flow: {t.name}`" for t in res.flows.get(c.id, [])]
+        names += [f"`ui: {t.name}`" for t in res.ui_cases.get(c.id, [])]
         tests = ", ".join(names) or "-"
         status = labels[res.coverage(c)] if c.testable else "**question**"
         lines.append(f"| {c.id} | {md_escape(c.quote)} | {tests} | {status} |")
@@ -126,9 +132,10 @@ def _questions(res: StoryResult) -> list[str]:
 
 
 def _review(res: StoryResult) -> list[str]:
-    if not (res.review or res.ui_review):
+    if not (res.review or res.flow_review or res.ui_review):
         return []
     rows = [f"| {cid} | `{f.case.name}` | {md_escape('; '.join(f.problems))} |" for cid, f in res.review]
+    rows += [f"| {cid} | `flow: {f.case.name}` | {md_escape('; '.join(f.problems))} |" for cid, f in res.flow_review]
     rows += [f"| {cid} | `ui: {f.case.name}` | {md_escape('; '.join(f.problems))} |" for cid, f in res.ui_review]
     return [
         "### Needs human review",
@@ -173,7 +180,7 @@ def _notes(res: StoryResult) -> list[str]:
 
 
 def _dropped(res: StoryResult) -> list[str]:
-    if not (res.invented or res.invalid or res.flaky or res.ui_flaky):
+    if not (res.invented or res.invalid or res.flaky or res.flow_flaky or res.ui_flaky):
         return []
     return [
         "### Dropped",
@@ -181,6 +188,7 @@ def _dropped(res: StoryResult) -> list[str]:
         *[f"- {cid}: invented, its quote isn't in the story: {md_escape(q)}" for cid, q in res.invented],
         *[f"- `{md_escape(n)}`: {md_escape(r)}" for n, r in res.invalid],
         *[f"- `{f.case.name}` ({cid}): flaky, {f.problems[0]}" for cid, f in res.flaky],
+        *[f"- `flow: {f.case.name}` ({cid}): flaky, {f.problems[0]}" for cid, f in res.flow_flaky],
         *[f"- `ui: {f.case.name}` ({cid}): flaky, {f.problems[0]}" for cid, f in res.ui_flaky],
         "",
     ]
@@ -323,6 +331,11 @@ def plan_markdown(plan: dict) -> str:
     for c in plan["api_cases"]:
         body = f" with `{md_escape(json.dumps(c['body']))}`" if c.get("body") is not None else ""
         lines.append(f"- **{c['criterion']}** `{c['name']}`: {c['operation_id']}{body}, expect {c['expect_status']}")
+    if plan.get("flows"):
+        lines += ["", "### Multi-step flows", ""]
+        for f in plan["flows"]:
+            steps = "; then ".join(_step_text(s) for s in f["flow"])
+            lines.append(f"- **{f['criterion']}** `{f['name']}`: {md_escape(steps)}")
     if plan["ui_cases"]:
         lines += ["", "### Browser cases", ""]
         for c in plan["ui_cases"]:
@@ -344,11 +357,20 @@ def plan_markdown(plan: dict) -> str:
     return "\n".join(lines)
 
 
+def _step_text(s: dict) -> str:
+    params = ", ".join(f"{k}={v}" for k, v in (s.get("path_params") or {}).items())
+    body = f" with {json.dumps(s['body'])}" if s.get("body") is not None else ""
+    auth = " as the signed-in user" if s.get("auth") else ""
+    save = f", keep {', '.join(s['save'])}" if s.get("save") else ""
+    return f"{s['operation_id']}({params}){body}{auth} expect {s['expect_status']}{save}"
+
+
 def _write_and_score(res: StoryResult, out: str, base_url: str, mutants: dict[str, str], log):
     """Write the kept tests, re-run them as plain pytest, and score them against the mutants."""
     write_tests(res.kept, out)
+    write_flow_tests(res.kept_flows, out)
     write_ui_tests(res.kept_ui, out)
-    if not (res.kept or res.kept_ui):
+    if not (res.kept or res.kept_flows or res.kept_ui):
         return None, {}
     ok, failing = run_pytest(out, base_url)
     log(f"generated suite against {base_url}: {'pass' if ok else 'FAIL ' + ', '.join(failing)}")

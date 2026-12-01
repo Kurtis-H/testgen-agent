@@ -38,6 +38,7 @@ import httpx
 from testgen_agent.agent import Flagged
 from testgen_agent.cases import InvalidCase, TestCase, validate
 from testgen_agent.executor import execute
+from testgen_agent.flows import Flow, execute_flow, validate_flow
 from testgen_agent.github import PullRequest, links_issue
 from testgen_agent.spec import Operation
 from testgen_agent.ui import Browser, UICase, validate_ui
@@ -58,7 +59,12 @@ DESIGNER = """You are a test designer. For each testable acceptance criterion, d
 Return a JSON array. Each item is either an automated case:
 {"criterion": "AC-1", "operation_id": "...", "name": "short_snake_case", "why": "what it checks",
  "query": {...}, "body": {...} or null, "expect_status": <int>, "expect_json": {"dot.path": value}}
-or, when one request can't check it (it needs setup or several steps), a manual check:
+or, when it takes several requests (sign in first, create then read back, the same email twice), a flow:
+{"criterion": "AC-1", "name": "short_snake_case", "why": "...", "flow": [step, step, ...]}
+where each step is an API case with "operation_id", plus "path_params" for {placeholders} in its path,
+"save": {"name": "dot.path"} to keep a value from its response, and "auth": "{{saved.token}}" to send it as a
+bearer token. Later steps use saved values as "{{saved.name}}". "{{unique_email}}" is the same in every step.
+or, only when no requests could check it, a manual check:
 {"criterion": "AC-1", "manual": "the steps a person would follow"}
 Rules:
 - Cover each criterion with a positive case and a negative one, and test boundaries exactly at the limit and one past.
@@ -130,6 +136,12 @@ class UIFlagged:
 
 
 @dataclass
+class FlowFlagged:
+    case: Flow
+    problems: list[str]
+
+
+@dataclass
 class StoryResult:
     criteria: list[Criterion] = field(default_factory=list)
     invented: list[tuple[str, str]] = field(default_factory=list)  # (id, quote) not found in the story
@@ -145,6 +157,10 @@ class StoryResult:
     ui_cases: dict[str, list[UICase]] = field(default_factory=dict)  # criterion -> kept
     ui_review: list[tuple[str, UIFlagged]] = field(default_factory=list)
     ui_flaky: list[tuple[str, UIFlagged]] = field(default_factory=list)
+    proposed_flows: list[tuple[str, Flow]] = field(default_factory=list)
+    flows: dict[str, list[Flow]] = field(default_factory=dict)  # criterion -> kept
+    flow_review: list[tuple[str, FlowFlagged]] = field(default_factory=list)
+    flow_flaky: list[tuple[str, FlowFlagged]] = field(default_factory=list)
     shots: dict[str, list[str]] = field(default_factory=dict)  # UI case name -> screenshots of a passing run
     pr_notes: list[str] = field(default_factory=list)  # code's checks of the PR against the story
 
@@ -157,12 +173,16 @@ class StoryResult:
         return [c for cs in self.ui_cases.values() for c in cs]
 
     @property
+    def kept_flows(self) -> list[Flow]:
+        return [c for cs in self.flows.values() for c in cs]
+
+    @property
     def questions(self) -> list[Criterion]:
         return [c for c in self.criteria if not c.testable]
 
     def coverage(self, criterion: Criterion) -> str:
         """covered, manual (only a human check), or gap. Decided by what was kept, not by the team."""
-        if self.cases.get(criterion.id) or self.ui_cases.get(criterion.id):
+        if self.cases.get(criterion.id) or self.ui_cases.get(criterion.id) or self.flows.get(criterion.id):
             return "covered"
         if any(m.criterion == criterion.id for m in self.manual):
             return "manual"
@@ -311,14 +331,36 @@ def _design(
         if "ui" in item:
             _accept_ui(item, known, ui, seen, res)
             continue
+        if "flow" in item:
+            _accept_flow(item, known, by_id, seen, res)
+            continue
         found = _accept(item, known, by_id, seen, res)
         if found is not None:
             res.proposed.append(found)
     log(
-        f"designer: {len(res.proposed)} API cases, {len(res.proposed_ui)} browser cases, "
+        f"designer: {len(res.proposed)} API cases, {len(res.proposed_flows)} flows, {len(res.proposed_ui)} browser cases, "
         f"{len(res.manual)} manual checks, {len(res.invalid)} rejected"
     )
     return True
+
+
+def _accept_flow(item: dict, known: set[str], by_id: dict[str, Operation], seen: set[str], res: StoryResult) -> None:
+    cid = str(item.get("criterion", "")).strip().upper()
+    name = str(item.get("name") or "?")[:60]
+    if cid not in known:
+        res.invalid.append((name, f"names criterion {cid or '(none)'}, which isn't a testable criterion"))
+        return
+    try:
+        flow = validate_flow(item, by_id)
+    except InvalidCase as exc:
+        res.invalid.append((name, str(exc)))
+        return
+    if "flow:" + flow.key() in seen:
+        res.invalid.append((flow.name, "duplicate of another case"))
+        return
+    seen.add("flow:" + flow.key())
+    flow.why = f"{cid}: {flow.why}".rstrip()[:200]
+    res.proposed_flows.append((cid, flow))
 
 
 def _accept_ui(item: dict, known: set[str], ui: bool, seen: set[str], res: StoryResult) -> None:
@@ -339,7 +381,7 @@ def _accept_ui(item: dict, known: set[str], ui: bool, seen: set[str], res: Story
         res.invalid.append((case.name, "duplicate of another case"))
         return
     seen.add("ui:" + case.key())
-    case.why = f"{cid}: {case.why}"[:200]
+    case.why = f"{cid}: {case.why}".rstrip()[:200]
     res.proposed_ui.append((cid, case))
 
 
@@ -368,7 +410,7 @@ def _accept(
         res.invalid.append((case.name, "duplicate of another case"))
         return None
     seen.add(case.key())
-    case.why = f"{cid}: {case.why}"[:200]
+    case.why = f"{cid}: {case.why}".rstrip()[:200]
     return cid, case
 
 
@@ -378,6 +420,14 @@ def _review(criteria_json: str, context: str, brain: Brain, res: StoryResult) ->
         {"criterion": cid, "name": c.name, "expect_status": c.expect_status, "body": c.body} for cid, c in res.proposed
     ]
     design += [{"criterion": cid, "name": c.name, "browser_steps": c.steps} for cid, c in res.proposed_ui]
+    design += [
+        {
+            "criterion": cid,
+            "name": f.name,
+            "flow": [f"{s.case.operation_id} -> {s.case.expect_status}" for s in f.steps],
+        }
+        for cid, f in res.proposed_flows
+    ]
     prompt = f"Criteria:\n{criteria_json}\n\nCases:\n{json.dumps(design)}\n\nSpec and changes:\n{context}"
     try:
         for note in _json_array(brain.ask("reviewer", REVIEWER, prompt)):
@@ -408,6 +458,18 @@ def prove(
             else:
                 res.flaky.append((cid, Flagged(case, [f"passed {passes}/{runs} runs"])))
                 log(f"  ~ flaky     {cid} {case.name}")
+        for cid, flow in res.proposed_flows:
+            outcomes = [execute_flow(flow, client) for _ in range(runs)]
+            passes = sum(o.passed for o in outcomes)
+            if passes == runs:
+                res.flows.setdefault(cid, []).append(flow)
+                log(f"  ✓ kept      {cid} {flow.name} (flow of {len(flow.steps)})")
+            elif passes == 0:
+                res.flow_review.append((cid, FlowFlagged(flow, outcomes[0].problems)))
+                log(f"  ? review    {cid} {flow.name} (flow): {'; '.join(outcomes[0].problems)}")
+            else:
+                res.flow_flaky.append((cid, FlowFlagged(flow, [f"passed {passes}/{runs} runs"])))
+                log(f"  ~ flaky     {cid} {flow.name} (flow)")
     if res.proposed_ui:
         _prove_ui(res, ui_url or base_url, runs, Path(shots_dir or "screenshots"), log)
 
@@ -441,8 +503,15 @@ class FakeTeam:
 
     model = "fake-team"
 
+    def __init__(self) -> None:
+        self.script = SIGNUP_SCRIPT
+
     def ask(self, role: str, system: str, user: str) -> str:
-        reply = SIGNUP_SCRIPT[role]
+        if role == "analyst":  # the story decides which script plays
+            self.script = ORDERS_SCRIPT if "Orders are private" in user else SIGNUP_SCRIPT
+        reply = self.script[role]
+        if self.script is ORDERS_SCRIPT:
+            return json.dumps(reply)
         if role == "designer" and "browser cases" in system:
             reply = reply + SIGNUP_UI_SCRIPT  # only when the run has pages to test
         if role == "reviewer" and "What the pull request changes" in user:
@@ -478,7 +547,10 @@ SIGNUP_SCRIPT: dict[str, list[dict]] = {
         {"criterion": "AC-4", "operation_id": "signup", "name": "mismatched confirmation refused", "body": _signup(confirm="correcthorsf"), "expect_status": 400},
         {"criterion": "AC-5", "operation_id": "signup", "name": "age 13 accepted", "why": "boundary: at the limit", "body": _signup(age=13), "expect_status": 201},
         {"criterion": "AC-5", "operation_id": "signup", "name": "age 12 refused", "why": "boundary: one under", "body": _signup(age=12), "expect_status": 400},
-        {"criterion": "AC-6", "manual": "Sign up with an email, then sign up again with the same email in different case; expect 409 the second time."},
+        {"criterion": "AC-6", "name": "second signup with the same email refused", "why": "two requests, one address", "flow": [
+            {"operation_id": "signup", "body": _signup(), "expect_status": 201},
+            {"operation_id": "signup", "body": _signup(name="Bea"), "expect_status": 409},
+        ]},
         {"criterion": "AC-8", "operation_id": "signup", "name": "password without a number refused", "body": _signup(password="abcdefghij", confirm="abcdefghij"), "expect_status": 400},
         {"criterion": "AC-9", "operation_id": "signup", "name": "nickname is optional", "body": _signup(), "expect_status": 201},
         {"criterion": "AC-1", "operation_id": "createUser", "name": "admin creates account", "body": _signup(), "expect_status": 201},
@@ -487,7 +559,7 @@ SIGNUP_SCRIPT: dict[str, list[dict]] = {
         {"about": "AC-3", "note": "The browser case fixes a short password and submits again; also check that the other fields' errors clear."},
         {"about": "AC-5", "note": "The spec says age 13 to 120, but the story only gives a minimum. Ask whether 121 should be refused, then add a case."},
         {"about": "AC-4", "note": "Add a case where the confirmation differs only in letter case."},
-        {"about": "AC-6", "note": "Needs two requests, so it can't be one generated case; keep the manual check."},
+        {"about": "AC-6", "note": "The flow signs up twice with one address. Also try the same address in different letter case."},
     ],
 }  # fmt: skip
 
@@ -521,3 +593,43 @@ PR_REVIEW_SCRIPT: list[dict] = [
     {"about": "AC-4", "note": "The pull request's validateSignup never compares the password with its confirmation, yet the story requires it. Either it's missing from this change or it lives elsewhere; the mismatch case will tell."},
     {"about": "AC-6", "note": "Nothing in the pull request stops a second account with the same email."},
 ]  # fmt: skip
+
+
+def _login(user: str, password: str, status: int = 200, save: bool = True) -> dict:
+    step = {"operation_id": "login", "body": {"username": user, "password": password}, "expect_status": status}
+    return {**step, "save": {"token": "token"}} if save else step
+
+
+def _order(order_id: int, status: int, auth: bool = True, **expect: object) -> dict:
+    step: dict = {"operation_id": "get_order", "path_params": {"order_id": order_id}, "expect_status": status}
+    if auth:
+        step["auth"] = "{{saved.token}}"
+    return {**step, "expect_json": expect} if expect else step
+
+
+# For examples/stories/private-orders.md against vuln-shop. Alice owns order 1, Bob order 2.
+ORDERS_SCRIPT: dict[str, list[dict]] = {
+    "analyst": [
+        {"id": "AC-1", "text": "A shopper can sign in", "quote": "I can sign in with my username and password", "testable": True},
+        {"id": "AC-2", "text": "A wrong password is refused", "quote": "A wrong password is refused", "testable": True},
+        {"id": "AC-3", "text": "Shoppers see their own order and address", "quote": "I can see my own order, with its shipping address", "testable": True},
+        {"id": "AC-4", "text": "Another shopper's order looks like it doesn't exist", "quote": "Another shopper can't see my order, or even tell that it exists", "testable": True},
+        {"id": "AC-5", "text": "Orders need a signed-in user", "quote": "Without signing in, no one can see any order", "testable": True},
+        {"id": "AC-6", "text": "Orders can be cancelled", "quote": "I can cancel an order before it ships", "testable": True},
+    ],
+    "designer": [
+        {"criterion": "AC-1", "name": "alice signs in", "flow": [_login("alice", "alice123")]},
+        {"criterion": "AC-2", "operation_id": "login", "name": "wrong password refused", "body": {"username": "alice", "password": "nope"}, "expect_status": 401},
+        {"criterion": "AC-3", "name": "alice reads her own order", "why": "sign in, then read it back", "flow": [_login("alice", "alice123"), _order(1, 200, shipping_address="123 Alice Lane, Springfield")]},
+        {"criterion": "AC-4", "name": "alice cannot read bob's order", "why": "the IDOR check: it must look missing", "flow": [_login("alice", "alice123"), _order(2, 404)]},
+        {"criterion": "AC-4", "name": "a missing order looks the same", "why": "same answer as someone else's order", "flow": [_login("alice", "alice123"), _order(999999, 404)]},
+        {"criterion": "AC-5", "name": "no token, no order", "flow": [_order(1, 401, auth=False)]},
+        {"criterion": "AC-5", "name": "order before signing in", "why": "designer used the token before saving it", "flow": [_order(1, 401), _login("alice", "alice123")]},
+        {"criterion": "AC-3", "name": "read an order", "why": "designer left out the order id", "flow": [_login("alice", "alice123"), {"operation_id": "get_order", "auth": "{{saved.token}}", "expect_status": 200}]},
+        {"criterion": "AC-6", "manual": "Cancel an order before it ships and check it's gone."},
+    ],
+    "reviewer": [
+        {"about": "AC-4", "note": "Also check a signed-in user can't tell order 2 exists from timing or the error text."},
+        {"about": "AC-5", "note": "Try an expired or tampered token too, not only a missing one."},
+    ],
+}  # fmt: skip

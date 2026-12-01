@@ -75,7 +75,7 @@ No GPU? `--provider fake` uses a scripted planner that makes realistic mistakes 
 | Role | Its job | What code checks after it |
 |---|---|---|
 | **Analyst** | Lists the story's acceptance criteria, each with the exact words it comes from. Marks vague ones ("should feel quick") as questions for the product owner. | Each quote must really be in the story. A criterion the analyst made up is dropped, and so is every test written for it. |
-| **Test designer** | Designs positive, negative and boundary cases for each criterion, as JSON: API requests, and browser steps for what a user sees on a page. A check that needs several requests becomes a manual check rather than a fake test. | API cases pass the same spec validation as `testgen`. Browser cases may only use five steps (open a page, fill a field by its label, click a button by its name, check a test id's text, check it's empty), and may only open pages of the app under test. |
+| **Test designer** | Designs positive, negative and boundary cases for each criterion, as JSON: API requests, multi-step flows (sign in and use the token, sign up twice with one email), and browser steps for what a user sees on a page. Only a check no request can make becomes a manual check. | API cases and every step of a flow pass the same spec validation as `testgen`; a flow can only use a saved value after a step saves it.  Browser cases may only use five steps (open a page, fill a field by its label, click a button by its name, check a test id's text, check it's empty), and may only open pages of the app under test. |
 | **Reviewer** | Reads the design like a QA lead: missing negatives, boundaries, places where the story and the spec disagree, and, given a pull request, criteria its diff doesn't implement. | Nothing: its notes go to a human. Coverage is computed from the tests that were kept, so the reviewer can't mark a criterion covered. |
 
 Then a person decides, twice:
@@ -105,12 +105,33 @@ The issue and pull request come from GitHub's REST API (read-only; `GITHUB_TOKEN
 
 Against bug-hunt-lab, from [the signup issue](examples/github/signup-issue.json) and [its pull request](examples/github/signup-pr.json), the scripted team's [plan](examples/story-plan.md) was approved and run ([report](examples/story-report.md)):
 
-- 8 API and 4 browser tests kept, covering 5 of 6 testable criteria. The sixth (one account per email) needs two requests, so it's a manual check, and "should feel quick" went to the product owner as a question.
+- 8 API, 1 multi-step and 4 browser tests kept, covering all 6 testable criteria. One account per email takes two requests, so it's a two-step flow (sign up, then sign up again with the same address and expect 409), and "should feel quick" went to the product owner as a question.
 - The code dropped a rule the analyst invented, three bad API cases, and two browser cases: one that opened another site, one that tried to run JavaScript. A wrong expectation (a blank name accepted) failed every run and went to review, unchanged.
 - The reviewer, reading the pull request, noticed its `validateSignup` never compares the password with its confirmation.
 - **All 3 signup bugs caught.** SIGNUP-3 is an error message that never clears once fixed. The API is correct, so only a browser can see it, and only the browser case that fixes a short password and submits again catches it:
 
 ![The SIGNUP-3 bug: an 8-character password, but the "at least 8 characters" error is still on screen](examples/screenshots/signup-3-caught.png)
+
+### Multi-step flows and sign-in
+
+Some rules take more than one request to check. A flow is a list of steps run in order: a step can `save` a value from its response, and later steps use it as `{{saved.name}}`, or send it as a bearer token with `"auth": "{{saved.token}}"`. `{{unique_email}}` is the same address in every step of one run. Code checks every step against the spec, refuses a step that uses a value nothing has saved yet, and puts path values in as one escaped segment, so `1/../2` can't walk to another order.
+
+Against [vuln-shop](https://github.com/Kurtis-H/vuln-shop), from a five-line ["orders are private" story](examples/stories/private-orders.md) ([report](examples/flows-report.md)):
+
+- 1 API test and 5 flows kept, covering all 5 criteria. The code dropped a criterion the analyst invented, a flow that used the token before signing in, and one that left out the order id.
+- **The IDOR bug (VULN-02) caught.** In vulnerable mode any signed-in user can read any order. A single request can't show that; this flow can:
+
+```python
+def test_flow_alice_cannot_read_bob_s_order(client):
+    run = Run()
+    r = client.request('POST', '/api/login', json=run.fill({'username': 'alice', 'password': 'alice123'}))
+    assert r.status_code == 200, r.text
+    run.saved['token'] = get_path(r.json(), 'token')
+    r = client.request('GET', run.path('/api/orders/{order_id}', {'order_id': 2}), headers=run.bearer('{{saved.token}}'))
+    assert r.status_code == 404, r.text
+```
+
+It passes against secure mode and fails against vulnerable mode. Getting there needed one fix in vuln-shop: its spec didn't list the 401 and 404 it returns, and a generator bound to the spec can only expect what the spec documents.
 
 CI runs this whole flow with the scripted team, including a check that an unapproved plan refuses to run, and requires all three bugs caught. `--provider ollama --model <model>` runs every role on one free local model. Browser cases need `pip install "testgen-agent[ui]"` and `playwright install chromium` (or `PW_CHANNEL=chrome` to use an installed Chrome).
 
@@ -119,11 +140,11 @@ CI runs this whole flow with the scripted team, including a check that an unappr
 - **JSON proposals over generated code.** It costs some flexibility (no custom setup steps yet) and buys safety plus easy review: each test is one readable record.
 - **Spec-bounded.** Tests can only use what the spec documents. A model that has spotted something the spec doesn't say is a reason to fix the spec, not to bypass it.
 - **Mutation score as the quality metric,** not test count or coverage. A hundred passing tests that catch no bugs score zero.
-- **No auth yet.** The roadmap includes bearer tokens and multi-step flows (create, then read back).
+- **Sign-in through flows, not a fixture.** A flow's first step signs in and saves the token, so a test can act as two different users. That's what an access-control check needs.
 
 ## Roadmap
 
-- [ ] Auth (login fixture + token) and multi-step flows
+- [x] Sign-in and multi-step flows (story2tests)
 - [ ] Feed review-list items back to the model with the actual response, so it can explain whether it's a bug
 - [ ] Run [flaky-hunter](https://github.com/Kurtis-H/flaky-hunter) over repeated runs of the generated suite
 

@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from testgen_agent.cases import InvalidCase, TestCase, validate
+from testgen_agent.flows import Flow, validate_flow
 from testgen_agent.spec import Operation
 from testgen_agent.story import Criterion, Manual, StoryResult
 from testgen_agent.ui import UICase, validate_ui
@@ -46,6 +47,7 @@ def plan_doc(res: StoryResult, source: dict, model: str) -> dict:
         "source": source,
         "criteria": [asdict(c) for c in res.criteria],
         "api_cases": [{"criterion": cid, "operation_id": c.operation_id, **_api_fields(c)} for cid, c in res.proposed],
+        "flows": [{"criterion": cid, **flow_fields(f)} for cid, f in res.proposed_flows],
         "ui_cases": [{"criterion": cid, "name": c.name, "why": c.why, "ui": c.steps} for cid, c in res.proposed_ui],
         "manual": [asdict(m) for m in res.manual],
         "dropped": {"invented": res.invented, "invalid": res.invalid},
@@ -53,6 +55,21 @@ def plan_doc(res: StoryResult, source: dict, model: str) -> dict:
         "pull_request_notes": res.pr_notes,
         "errors": res.errors,
     }
+
+
+def flow_fields(f: Flow) -> dict:
+    steps = []
+    for s in f.steps:
+        step = {"operation_id": s.case.operation_id, **_api_fields(s.case)}
+        step.pop("why")
+        if s.path_params:
+            step["path_params"] = s.path_params
+        if s.auth:
+            step["auth"] = s.auth
+        if s.save:
+            step["save"] = s.save
+        steps.append(step)
+    return {"name": f.name, "why": f.why, "flow": steps}
 
 
 def _api_fields(c: TestCase) -> dict:
@@ -110,6 +127,16 @@ def load_plan(path: str | Path, ops: list[Operation]) -> tuple[StoryResult, dict
             raise PlanError(f"case {item.get('name')!r}: {exc}") from exc
         case.why = str(item.get("why", ""))[:200]
         res.proposed.append((cid, case))
+    for item in doc.get("flows") or []:
+        cid = item.get("criterion")
+        if cid not in known:
+            raise PlanError(f"flow {item.get('name')!r}: unknown criterion")
+        try:
+            flow = validate_flow(item, by_id)
+        except InvalidCase as exc:
+            raise PlanError(f"flow {item.get('name')!r}: {exc}") from exc
+        flow.why = str(item.get("why", ""))[:200]
+        res.proposed_flows.append((cid, flow))
     for item in doc.get("ui_cases") or []:
         cid = item.get("criterion")
         if cid not in known:
@@ -138,10 +165,15 @@ def results_doc(res: StoryResult, plan: dict | None, mutants: dict[str, list[str
         "plan_sha256": digest(plan) if plan else None,
         "plan_approved_by": (plan or {}).get("approval", {}).get("by"),
         "coverage": {c.id: res.coverage(c) for c in testable},
-        "kept": {"api": [c.name for c in res.kept], "browser": [c.name for c in res.kept_ui]},
+        "kept": {
+            "api": [c.name for c in res.kept],
+            "flows": [f.name for f in res.kept_flows],
+            "browser": [c.name for c in res.kept_ui],
+        },
         "review": [{"criterion": cid, "case": f.case.name, "problems": f.problems} for cid, f in res.review]
+        + [{"criterion": cid, "case": f.case.name, "problems": f.problems} for cid, f in res.flow_review]
         + [{"criterion": cid, "case": f.case.name, "problems": f.problems} for cid, f in res.ui_review],
-        "flaky": [f.case.name for _, f in res.flaky] + [f.case.name for _, f in res.ui_flaky],
+        "flaky": [f.case.name for _, f in res.flaky + res.flow_flaky + res.ui_flaky],
         "screenshots": res.shots,
         "suite_reran_green": suite_ok,
         "mutants": mutants,
