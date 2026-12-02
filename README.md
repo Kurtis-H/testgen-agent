@@ -147,21 +147,26 @@ A local model makes slips the scripted team doesn't, so code gives it the same h
 
 ### On a real local model
 
-Both stories, on `qwen2.5-coder:14b` on a desktop GPU, against the same apps. Run 1 is v0.3.0; run 2 added test data, forgiving operation names, path params on single requests and the repair round; run 3 added asserting only stated text:
+Both stories, on `qwen2.5-coder:14b` on a desktop GPU, against the same apps. Run 1 is v0.3.0; run 2 added test data, forgiving operation names, path params on single requests and the repair round; run 3 added asserting only stated text; run 4 is the same code after fixing the crash run 3 found:
 
 | Story | Run | Tests kept | Criteria covered | Bugs caught |
 |---|---|---|---|---|
 | Orders are private (vuln-shop) | [1](examples/real-model/run1-orders.md) | 2 | 1 of 5 | 0 of 1 |
 | | [2](examples/real-model/run2-orders.md) | 4 | 4 of 5 | **1 of 1** |
+| | 3 | crashed | - | - |
+| | [4](examples/real-model/run4-orders.md) | 5 | 4 of 5 | **1 of 1** |
 | Signup (bug-hunt-lab) | [1](examples/real-model/run1-signup.md) | 0 | 0 of 6 | 0 of 3 |
 | | [2](examples/real-model/run2-signup.md) | 1 | 1 of 6 | 0 of 3 |
 | | [3](examples/real-model/run3-signup.md) | 4 | 3 of 6 | 0 of 3 |
+| | [4](examples/real-model/run4-signup.md) | 4 | 3 of 6 | 0 of 3 |
 
 What moved the numbers, and what didn't:
 
 - **Orders, run 1:** the story didn't name any accounts, so the model guessed, and every sign-in got a 401. Run 2's test data fixed that, and the model wrote the flow that catches VULN-02 (bob reads alice's order, expects 404) without help.
 - **Signup, run 1:** every case left out its operation. Run 2 resolved some and the repair round fixed 5 of 10, but most of what was left asserted error messages the model made up ("Invalid email format" where the app says "Enter a valid email address"). Each failed against the correct app and went to review, so none could catch a bug. That's why only stated text is asserted now.
 - **Signup, run 3:** with its made-up messages removed, 4 cases ran and passed, covering 3 criteria. Still no bug caught, and the reason is the model's test ideas, not the tooling: its invalid email was `invalid-email` (SIGNUP-1 lets through `a@b`, which has an `@`), it never tried a password of exactly 8 characters (SIGNUP-2), and it designed no browser case (SIGNUP-3 only shows on the page). The instructions ask for boundaries; this model didn't write them.
+- **Orders, run 4:** the same coverage as run 2, and VULN-02 caught again. Its sign-in case expected the token to equal `.*`; that assertion was dropped as unstated, so the case ran and was kept instead of going to review.
+- **Signup, run 4** matched run 3, so the ceiling looks like the model's. Two near misses went to review: it got the short-password message right but expected a list where the API returns an object, and it tested "email already used" with a single request, so the email was never used.
 - **Orders, run 3** crashed: a flow compared a response to `{{saved.token}}` in the step that saves it. That's a bug in testgen-agent, now fixed: flow checks refuse a saved value in an expectation before a step saves it, the same as in a request.
 - **Still the model's:** in run 2 it filed the wrong-password case under AC-1 rather than AC-2, so AC-2 shows as a gap, and its "sign in works" case expected the token to equal the regex `.*`. In run 1 a case named "wrong password" signed in as a made-up user, and the model's reviewer didn't notice. Code can't catch a test that's plausible but tests the wrong thing; that's what the human approval step is for.
 
@@ -178,7 +183,8 @@ CI runs this whole flow with the scripted team, including a check that an unappr
 
 - [x] Sign-in and multi-step flows (story2tests)
 - [x] Test data and a repair round, for real models (story2tests)
-- [ ] Rerun on the real model with stated-text-only assertions, and on a second model
+- [x] Rerun on the real model with stated-text-only assertions
+- [ ] The same stories on a second model
 - [ ] Feed review-list items back to the model with the actual response, so it can explain whether it's a bug
 - [ ] Run [flaky-hunter](https://github.com/Kurtis-H/flaky-hunter) over repeated runs of the generated suite
 
